@@ -12,6 +12,7 @@ import type {
   RunStatus,
   RunStep,
   RunStepId,
+  RunStepProgress,
   RunStepStatus,
 } from '@/lib/types';
 
@@ -161,6 +162,11 @@ export function withStepStatus(
             status === 'skipped'
               ? now
               : undefined,
+          ...(status === 'done' ||
+          status === 'failed' ||
+          status === 'skipped'
+            ? { progress: undefined }
+            : {}),
           ...(detail !== undefined ? { detail } : {}),
         };
       })
@@ -179,6 +185,35 @@ export function withStepStatus(
   return {
     ...run,
     steps: nextSteps,
+    updatedAt: now,
+  };
+}
+
+export function withStepProgress(
+  run: AgentRun,
+  stepId: RunStepId,
+  progress: RunStepProgress | undefined
+): AgentRun {
+  const now = Date.now();
+  return {
+    ...run,
+    steps: run.steps.map((step) =>
+      step.id === stepId ? { ...step, progress } : step
+    ),
+    updatedAt: now,
+  };
+}
+
+export function withRunPhase(
+  run: AgentRun,
+  activePhase: 'gemini' | 'ffmpeg' | 'local'
+): AgentRun {
+  const now = Date.now();
+  return {
+    ...run,
+    activePhase,
+    geminiWaitStartedAt:
+      activePhase === 'gemini' ? (run.geminiWaitStartedAt ?? now) : undefined,
     updatedAt: now,
   };
 }
@@ -266,6 +301,8 @@ export function withRunFinalState(
   return {
     ...run,
     status: input.status,
+    activePhase: undefined,
+    geminiWaitStartedAt: undefined,
     ...(input.statusNote !== undefined ? { statusNote: input.statusNote } : {}),
     ...(input.error !== undefined ? { error: input.error } : {}),
     updatedAt: now,

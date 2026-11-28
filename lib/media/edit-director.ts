@@ -6,25 +6,34 @@ import {
 import { callGeminiWithPolicy } from '@/lib/ai/gemini-policy';
 import { extractJsonFromText } from '@/lib/ai/plan-schema';
 import { formatBytes } from '@/lib/media/process';
-import type { GeminiUsageMetadata, MediaKind } from '@/lib/types';
-import type { MediaAnalysis } from './analyzer';
+import type {
+  GeminiUsageMetadata,
+  MediaKind,
+  MediaRole,
+  ProjectReferenceStyle,
+} from '@/lib/types';
+import type { MediaAnalysis, VoiceMapSegment } from './analyzer';
 import { EDIT_DIRECTOR_PROMPT } from './edit-director-prompt';
 import {
   COLOR_GRADES,
   EDIT_SPEC_JSON_SCHEMA,
   fillTrackDefaults,
+  MAX_AV_TRACKS,
   MAX_TIMELINE_SECONDS,
   normalizeEditSpec,
+  reconcileSpecDurationWithMedia,
   type ColorGradePreset,
   type EditFormat,
   type EditSpec,
   type MediaMetaEntry,
+  type StillMotion,
 } from './edit-types';
 
 export interface MediaItem {
   id?: string;
   mediaId?: string;
   kind: MediaKind | 'file';
+  role?: MediaRole;
   name: string;
   size: number;
   duration?: number;
@@ -43,9 +52,15 @@ export interface GenerateEditSpecInput {
   analysis: MediaAnalysis | null;
   format: EditFormat;
   targetSeconds: number;
+  durationBasis?: string;
   language: 'en' | 'bn' | 'auto';
   referenceOnly?: boolean;
   referenceMediaIds?: string[];
+  referenceStyle?: ProjectReferenceStyle;
+  voiceMap?: VoiceMapSegment[];
+  voiceoverMediaId?: string;
+  voiceoverDurationSec?: number;
+  scriptText?: string;
   existingEditSpec?: EditSpec;
   allowHybridMG?: boolean;
   backupModelName?: string;
@@ -62,6 +77,8 @@ export interface EditDirectorResult {
   spec: EditSpec;
   brief: string;
   warnings: string[];
+  voiceSynced: boolean;
+  voiceCutsCount: number;
   calls: number;
   tokens: EditDirectorTokens;
   ms: number;
@@ -275,9 +292,11 @@ function buildMediaSummaryTable(
     const analyzed = analysisById.get(id);
     const role = referenceSet.has(id)
       ? 'REFERENCE ONLY (style inspiration - DO NOT place on timeline)'
-      : item.kind === 'audio'
-        ? analyzed?.audioRole ?? 'audio'
-        : 'timeline';
+      : item.role && item.role !== 'unknown'
+        ? item.role
+        : item.kind === 'audio'
+          ? analyzed?.audioRole ?? 'audio'
+          : 'timeline';
     const dims =
       typeof item.width === 'number' &&
       typeof item.height === 'number' &&
@@ -306,10 +325,21 @@ function buildSystemPrompt(analysis: MediaAnalysis | null): string {
 
   if (analysis) {
     const compactAnalysis = {
-      items: analysis.items,
+      items: analysis.items.map((item) => ({
+        mediaId: item.mediaId,
+        colors: item.colors,
+        mood: item.mood,
+        contentSummary: item.contentSummary,
+        ...(item.pacing !== undefined ? { pacing: item.pacing } : {}),
+        ...(item.transitionStyle ? { transitionStyle: item.transitionStyle } : {}),
+        ...(item.colorGrade ? { colorGrade: item.colorGrade } : {}),
+        ...(item.textStyle ? { textStyle: item.textStyle } : {}),
+        ...(item.audioRole ? { audioRole: item.audioRole } : {}),
+      })),
       overallMood: analysis.overallMood,
       suggestedPalette: analysis.suggestedPalette,
       suggestedMusicStyle: analysis.suggestedMusicStyle,
+      ...(analysis.language ? { language: analysis.language } : {}),
     };
     sections.push(
       `MEDIA_ANALYSIS_JSON:\n${JSON.stringify(compactAnalysis, null, 2)}`
@@ -329,11 +359,38 @@ function buildUserPrompt(
     input.analysis,
     referenceSet
   );
+  const basisNote = input.durationBasis ? ` (${input.durationBasis})` : '';
   const sections: string[] = [
     `USER REQUEST:\n${effectiveRequest}`,
-    `TARGET SETTINGS:\n- format: ${input.format}\n- targetSeconds: ${input.targetSeconds}\n- language: ${input.language}\n- allowHybridMG: ${input.allowHybridMG !== false ? 'yes (use MGTrack only if branding/intro/outro/CTA helps)' : 'no (omit MGTracks)'}`,
+    `TARGET SETTINGS:\n- format: ${input.format}\n- targetSeconds: ${input.targetSeconds}${basisNote}\n- language: ${input.language}\n- allowHybridMG: ${input.allowHybridMG !== false ? 'yes (use MGTrack only if branding/intro/outro/CTA helps)' : 'no (omit MGTracks)'}`,
     `UPLOADED MEDIA SUMMARY:\n${mediaTable}`,
   ];
+
+  if (input.voiceMap && input.voiceMap.length > 0) {
+    const voiceDur =
+      input.voiceoverDurationSec ??
+      input.voiceMap[input.voiceMap.length - 1]?.end ??
+      input.targetSeconds;
+    const mapLines = input.voiceMap.map(
+      (seg, idx) =>
+        `#${idx + 1} [${seg.start.toFixed(2)}s -> ${seg.end.toFixed(2)}s] topic="${seg.topic}" | "${seg.text.slice(0, 120)}"`
+    );
+    sections.push(
+      `VOICE_MAP (master voiceover duration: ${voiceDur.toFixed(2)}s, voiceoverId=${input.voiceoverMediaId ?? 'auto'} — match visual cuts to these exact boundaries, split beats >6s into 2-3 clips/stills, mute footage audio volume=0):\n${mapLines.join('\n')}`
+    );
+  }
+
+  if (input.scriptText && input.scriptText.trim().length > 0) {
+    sections.push(
+      `USER SCRIPT (authoritative wording & section cues for topics/captions):\n${input.scriptText.trim().slice(0, 4000)}`
+    );
+  }
+
+  if (input.referenceStyle) {
+    sections.push(
+      `REFERENCE STYLE TARGET (apply pacing/grade/transitions/caption feel to timeline):\n${JSON.stringify(input.referenceStyle)}`
+    );
+  }
 
   if (referenceSet.size > 0) {
     sections.push(
@@ -448,6 +505,173 @@ function extractBriefAndSpecInput(parsed: unknown): {
       'Assembled timeline edit tailored to your media and request.'
     ),
     specCandidate: rest,
+  };
+}
+
+function finalizeVoiceSyncAndDuration(
+  spec: EditSpec,
+  input: GenerateEditSpecInput,
+  warnings: string[]
+): { spec: EditSpec; voiceSynced: boolean; voiceCutsCount: number } {
+  const referenceSet = new Set(input.referenceMediaIds ?? []);
+  const hasVoiceover =
+    Boolean(input.voiceoverMediaId) ||
+    Boolean(input.voiceMap && input.voiceMap.length > 0);
+  const availableVisuals: Array<{
+    mediaId: string;
+    kind: 'video' | 'image';
+    role?: MediaRole;
+    duration?: number;
+  }> = [];
+  for (let idx = 0; idx < input.mediaItems.length; idx++) {
+    const item = input.mediaItems[idx];
+    const mediaId = resolveMediaId(item, idx);
+    if (
+      (item.kind === 'video' || item.kind === 'image') &&
+      item.role !== 'reference' &&
+      item.role !== 'logo' &&
+      !referenceSet.has(mediaId)
+    ) {
+      availableVisuals.push({
+        mediaId,
+        kind: item.kind,
+        ...(item.role !== undefined ? { role: item.role } : {}),
+        ...(item.duration !== undefined ? { duration: item.duration } : {}),
+      });
+    }
+  }
+
+  // Enforce voiceover audio rules deterministically:
+  // mute footage when voiceover exists, keep voiceover volume 1.0, music <= 0.18
+  const adjustedTracks = spec.tracks.map((track) => {
+    if (track.kind === 'video' && hasVoiceover) {
+      return { ...track, volume: 0 };
+    }
+    if (track.kind === 'audio' && hasVoiceover) {
+      if (input.voiceoverMediaId && track.mediaId === input.voiceoverMediaId) {
+        return { ...track, volume: 1 };
+      }
+      const mediaItem = input.mediaItems.find(
+        (m, idx) => resolveMediaId(m, idx) === track.mediaId
+      );
+      if (mediaItem?.role === 'music' || track.mediaId !== input.voiceoverMediaId) {
+        return { ...track, volume: Math.min(0.18, track.volume) };
+      }
+    }
+    return track;
+  });
+
+  // Ensure voiceover AudioTrack exists if voiceoverMediaId was provided
+  if (
+    input.voiceoverMediaId &&
+    !adjustedTracks.some(
+      (t) => t.kind === 'audio' && t.mediaId === input.voiceoverMediaId
+    )
+  ) {
+    adjustedTracks.push({
+      kind: 'audio',
+      mediaId: input.voiceoverMediaId,
+      startAt: 0,
+      inPoint: 0,
+      ...(input.voiceoverDurationSec && input.voiceoverDurationSec > 0
+        ? { outPoint: Math.min(MAX_TIMELINE_SECONDS, input.voiceoverDurationSec) }
+        : {}),
+      volume: 1,
+    });
+  }
+
+  let nextSpec: EditSpec = {
+    ...spec,
+    tracks: adjustedTracks,
+  };
+
+  // Validate second-by-second visual coverage when voiceover exists
+  if (hasVoiceover && availableVisuals.length > 0) {
+    const voiceEnd = Math.min(
+      MAX_TIMELINE_SECONDS,
+      Math.max(
+        input.voiceoverDurationSec ?? 0,
+        input.voiceMap && input.voiceMap.length > 0
+          ? input.voiceMap[input.voiceMap.length - 1].end
+          : 0,
+        input.targetSeconds
+      )
+    );
+    const currentVideoTracks = nextSpec.tracks.filter((t) => t.kind === 'video');
+    let visualSum = currentVideoTracks.reduce((acc, t) => {
+      const sp = t.speed ?? 1;
+      return acc + Math.max(0.05, (t.outPoint - t.inPoint) / sp);
+    }, 0);
+
+    if (voiceEnd > 0.5 && visualSum < voiceEnd - 0.35) {
+      const appended = [...nextSpec.tracks];
+      const motions: readonly StillMotion[] = [
+        'zoom-in',
+        'zoom-out',
+        'pan-left',
+        'pan-right',
+      ];
+      let cursorIdx = currentVideoTracks.length;
+      while (visualSum < voiceEnd - 0.25) {
+        const avCount = appended.filter(
+          (t) => t.kind === 'video' || t.kind === 'audio'
+        ).length;
+        if (avCount >= MAX_AV_TRACKS) break;
+
+        const visual = availableVisuals[cursorIdx % availableVisuals.length];
+        const remaining = Math.max(0.5, voiceEnd - visualSum);
+        const clipLen =
+          visual.kind === 'image'
+            ? Math.min(4.5, remaining)
+            : Math.min(Math.max(1.5, (visual.duration ?? 5) - 0.2), remaining, 6);
+        const finalLen = Math.min(remaining, Math.max(0.5, clipLen));
+        appended.push({
+          kind: 'video',
+          mediaId: visual.mediaId,
+          startAt: Math.round(visualSum * 100) / 100,
+          inPoint: 0,
+          outPoint: Math.round(finalLen * 100) / 100,
+          speed: 1,
+          volume: 0,
+          fit: 'cover',
+          ...(visual.kind === 'image'
+            ? { motion: motions[cursorIdx % motions.length] }
+            : {}),
+        });
+        visualSum += finalLen;
+        cursorIdx += 1;
+      }
+      nextSpec = {
+        ...nextSpec,
+        totalSeconds: Math.min(
+          MAX_TIMELINE_SECONDS,
+          Math.max(voiceEnd, Math.round(visualSum * 10) / 10)
+        ),
+        tracks: appended,
+      };
+      warnings.push('Filled trailing voiceover timeline gaps to maintain full visual coverage.');
+    }
+  }
+
+  const reconciled = reconcileSpecDurationWithMedia(
+    nextSpec,
+    hasVoiceover
+      ? Math.max(input.targetSeconds, input.voiceoverDurationSec ?? 0)
+      : input.targetSeconds,
+    availableVisuals,
+    hasVoiceover
+  );
+  if (reconciled.extended) {
+    warnings.push('Extended timeline with remaining uploaded clips to match target duration.');
+  }
+
+  const finalVideoTracks = reconciled.spec.tracks.filter((t) => t.kind === 'video');
+  const voiceCutsCount = hasVoiceover ? finalVideoTracks.length : 0;
+
+  return {
+    spec: reconciled.spec,
+    voiceSynced: hasVoiceover && voiceCutsCount > 0,
+    voiceCutsCount,
   };
 }
 
@@ -596,10 +820,18 @@ export async function generateEditSpec(
 
   const firstEval = evaluateOutput(firstRes.text);
   if (firstEval.ok && firstEval.spec) {
+    const firstWarnings = [...(firstEval.warnings ?? [])];
+    const finalized = finalizeVoiceSyncAndDuration(
+      firstEval.spec,
+      input,
+      firstWarnings
+    );
     return {
-      spec: firstEval.spec,
+      spec: finalized.spec,
       brief: firstEval.brief ?? 'Assembled video edit.',
-      warnings: firstEval.warnings ?? [],
+      warnings: firstWarnings,
+      voiceSynced: finalized.voiceSynced,
+      voiceCutsCount: finalized.voiceCutsCount,
       calls,
       tokens,
       ms: Math.round(performance.now() - startedAt),
@@ -709,10 +941,18 @@ export async function generateEditSpec(
   }
 
   if (secondEval.ok && secondEval.spec) {
+    const secondWarnings = [...(secondEval.warnings ?? [])];
+    const finalized = finalizeVoiceSyncAndDuration(
+      secondEval.spec,
+      input,
+      secondWarnings
+    );
     return {
-      spec: secondEval.spec,
+      spec: finalized.spec,
       brief: secondEval.brief ?? 'Assembled video edit.',
-      warnings: secondEval.warnings ?? [],
+      warnings: secondWarnings,
+      voiceSynced: finalized.voiceSynced,
+      voiceCutsCount: finalized.voiceCutsCount,
       calls,
       tokens,
       ms: Math.round(performance.now() - startedAt),

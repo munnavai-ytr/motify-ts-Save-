@@ -35,6 +35,13 @@ export interface AnalyzeMediaOptions {
   onStatus?: (event: GeminiStatusEvent) => void;
 }
 
+export interface VoiceMapSegment {
+  start: number;
+  end: number;
+  text: string;
+  topic: string;
+}
+
 export interface MediaAnalysisItem {
   mediaId: string;
   colors: string[];
@@ -45,6 +52,8 @@ export interface MediaAnalysisItem {
   colorGrade?: string;
   textStyle?: string;
   audioRole?: AudioRole;
+  language?: string;
+  voiceMap?: VoiceMapSegment[];
 }
 
 export interface MediaAnalysis {
@@ -56,6 +65,7 @@ export interface MediaAnalysis {
     accent: string;
   };
   suggestedMusicStyle: string;
+  language?: string;
   warnings: string[];
   rawResponse: string;
   modelName: string;
@@ -68,6 +78,13 @@ const MAX_TEXT_ANALYZER_CHARS = 24_000;
 const DEFAULT_MAX_VIDEO_FRAMES = 6;
 const AUDIO_ROLES: readonly AudioRole[] = ['voiceover', 'music', 'sfx', 'unknown'];
 
+const RawVoiceSegmentSchema = z.object({
+  start: z.union([z.string(), z.number()]),
+  end: z.union([z.string(), z.number()]),
+  text: z.string().trim().default(''),
+  topic: z.string().trim().default(''),
+});
+
 const RawAnalysisItemSchema = z.object({
   mediaId: z.string().trim().min(1),
   colors: z.array(z.string().trim()).min(1).max(6).default(['#0F172A']),
@@ -78,6 +95,8 @@ const RawAnalysisItemSchema = z.object({
   colorGrade: z.string().trim().nullable().optional(),
   textStyle: z.string().trim().nullable().optional(),
   audioRole: z.string().trim().nullable().optional(),
+  language: z.string().trim().nullable().optional(),
+  voiceMap: z.array(RawVoiceSegmentSchema).nullable().optional(),
 });
 
 const RawAnalysisPayloadSchema = z.object({
@@ -95,6 +114,7 @@ const RawAnalysisPayloadSchema = z.object({
       accent: '#38BDF8',
     }),
   suggestedMusicStyle: z.string().trim().default('upbeat-pop'),
+  language: z.string().trim().nullable().optional(),
 });
 
 const ANALYZER_RESPONSE_SCHEMA: Record<string, unknown> = {
@@ -128,6 +148,21 @@ const ANALYZER_RESPONSE_SCHEMA: Record<string, unknown> = {
             enum: ['voiceover', 'music', 'sfx', 'unknown'],
             nullable: true,
           },
+          language: { type: 'STRING', nullable: true },
+          voiceMap: {
+            type: 'ARRAY',
+            nullable: true,
+            items: {
+              type: 'OBJECT',
+              required: ['start', 'end', 'text', 'topic'],
+              properties: {
+                start: { type: 'STRING', nullable: false },
+                end: { type: 'STRING', nullable: false },
+                text: { type: 'STRING', nullable: false },
+                topic: { type: 'STRING', nullable: false },
+              },
+            },
+          },
         },
       },
     },
@@ -142,6 +177,7 @@ const ANALYZER_RESPONSE_SCHEMA: Record<string, unknown> = {
       },
     },
     suggestedMusicStyle: { type: 'STRING', nullable: false },
+    language: { type: 'STRING', nullable: true },
   },
 };
 
@@ -280,6 +316,49 @@ function normalizePacingValue(raw: number | string | null | undefined): number |
     if (trimmed === 'fast') return 2.0;
   }
   return undefined;
+}
+
+function parseTimestampSeconds(value: string | number): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value >= 0 ? value : null;
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const n = Number(trimmed);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+  const parts = trimmed.split(':').map((p) => Number(p));
+  if (parts.some((p) => !Number.isFinite(p) || p < 0)) {
+    return null;
+  }
+  if (parts.length === 2) {
+    return parts[0] * 60 + parts[1];
+  }
+  if (parts.length === 3) {
+    return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  }
+  return null;
+}
+
+function normalizeVoiceMap(
+  raw: Array<{ start: string | number; end: string | number; text: string; topic: string }> | null | undefined
+): VoiceMapSegment[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const parsed: VoiceMapSegment[] = [];
+  for (const seg of raw) {
+    const start = parseTimestampSeconds(seg.start);
+    const end = parseTimestampSeconds(seg.end);
+    if (start === null || end === null || end <= start) continue;
+    parsed.push({
+      start: Math.round(start * 100) / 100,
+      end: Math.round(end * 100) / 100,
+      text: seg.text.trim(),
+      topic: seg.topic.trim() || seg.text.trim().split(/\s+/).slice(0, 6).join(' '),
+    });
+  }
+  if (parsed.length === 0) return undefined;
+  return parsed.sort((a, b) => a.start - b.start);
 }
 
 export async function analyzeMedia(
@@ -484,6 +563,7 @@ export async function analyzeMedia(
   const normalizedItems: MediaAnalysisItem[] = validated.items.map((entry) => {
     const pacing = normalizePacingValue(entry.pacing);
     const audioRole = normalizeAudioRole(entry.audioRole);
+    const voiceMap = normalizeVoiceMap(entry.voiceMap);
     return {
       mediaId: entry.mediaId,
       colors: entry.colors.slice(0, 3),
@@ -494,14 +574,21 @@ export async function analyzeMedia(
       ...(entry.colorGrade ? { colorGrade: entry.colorGrade } : {}),
       ...(entry.textStyle ? { textStyle: entry.textStyle } : {}),
       ...(audioRole ? { audioRole } : {}),
+      ...(entry.language ? { language: entry.language } : {}),
+      ...(voiceMap ? { voiceMap } : {}),
     };
   });
+
+  const inferredLanguage =
+    validated.language ??
+    normalizedItems.find((i) => i.language)?.language;
 
   return {
     items: normalizedItems,
     overallMood: validated.overallMood,
     suggestedPalette: validated.suggestedPalette,
     suggestedMusicStyle: validated.suggestedMusicStyle,
+    ...(inferredLanguage ? { language: inferredLanguage } : {}),
     warnings,
     rawResponse: result.text,
     modelName: result.answeringModel,

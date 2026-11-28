@@ -8,10 +8,10 @@ export const HEX_COLOR_REGEX = /^#[0-9A-Fa-f]{6}$/;
 export const VIDEO_FORMAT_ENUM = ['9:16', '16:9', '1:1'] as const;
 
 export const DURATION_LIMITS: Record<VideoType, { min: number; max: number }> = {
-  Title: { min: 3, max: 6 },
-  'Lower third': { min: 4, max: 8 },
-  'Short ad': { min: 10, max: 30 },
-  Explainer: { min: 20, max: 60 },
+  Title: { min: 3, max: 10 },
+  'Lower third': { min: 4, max: 10 },
+  'Short ad': { min: 10, max: 60 },
+  Explainer: { min: 20, max: 300 },
 };
 
 export const PlanPaletteSchema = z.object({
@@ -80,7 +80,7 @@ export const PlanSchema = z.object({
   scenes: z
     .array(PlanSceneSchema)
     .min(1, 'plan must have at least 1 scene')
-    .max(8, 'plan can have at most 8 scenes'),
+    .max(40, 'plan can have at most 40 scenes'),
   audio: PlanAudioInputSchema.nullable().optional(),
 });
 

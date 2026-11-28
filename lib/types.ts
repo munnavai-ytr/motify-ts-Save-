@@ -1,3 +1,4 @@
+import type { AgentModeId } from '@/lib/agent/modes';
 import type { GeminiErrorKind } from '@/lib/ai/gemini-errors';
 import type { AudioSpec } from '@/lib/kit/audio/types';
 import type { AuditReport } from '@/lib/kit/audit/audit';
@@ -104,6 +105,41 @@ export type RunStatus =
 
 export type MediaKind = 'image' | 'video' | 'audio' | 'text' | 'pdf';
 
+export type MediaRole =
+  | 'reference'
+  | 'footage'
+  | 'voiceover'
+  | 'music'
+  | 'script'
+  | 'photo'
+  | 'logo'
+  | 'unknown';
+
+export type AwaitingAssetKind =
+  | 'photos'
+  | 'footage'
+  | 'voiceover'
+  | 'script'
+  | 'music';
+
+export interface ProjectReferenceStyle {
+  pacing?: number;
+  colorGrade?: string;
+  transitionStyle?: string;
+  textStyle?: string;
+  overallMood?: string;
+  suggestedMusicStyle?: string;
+}
+
+export interface ProjectBrief {
+  goal: string;
+  awaiting: AwaitingAssetKind[];
+  referenceIds: string[];
+  referenceStyle?: ProjectReferenceStyle;
+  buildWhenReady?: boolean;
+  updatedAt: number;
+}
+
 export interface AttachmentRef {
   mediaId: string;
   kind: MediaKind;
@@ -113,6 +149,7 @@ export interface AttachmentRef {
   width?: number;
   height?: number;
   duration?: number;
+  role?: MediaRole;
 }
 
 export interface MediaRecord {
@@ -132,6 +169,7 @@ export interface MediaRecord {
   width?: number;
   height?: number;
   duration?: number;
+  role?: MediaRole;
 }
 
 export type PendingAttachmentStatus = 'processing' | 'ready' | 'error';
@@ -152,6 +190,7 @@ export interface PendingAttachment {
 export interface QueuedMessageDraft {
   id: string;
   text: string;
+  mode?: AgentModeId;
   attachments: Array<Omit<MediaRecord, 'projectId'>>;
   createdAt: number;
   status: 'queued' | 'paused_failed';
@@ -177,6 +216,13 @@ export type RunStepStatus =
   | 'failed'
   | 'skipped';
 
+export interface RunStepProgress {
+  label: string;
+  percent?: number;
+  detail?: string;
+  etaSeconds?: number;
+}
+
 export interface RunStep {
   id: RunStepId;
   label: string;
@@ -185,6 +231,7 @@ export interface RunStep {
   finishedAt?: number;
   detail?: string;
   subNotes?: string[];
+  progress?: RunStepProgress;
 }
 
 export interface RouterStructuredResponse {
@@ -261,6 +308,8 @@ export interface AgentRun {
   subNotes?: string[];
   skippedAttachments?: string[];
   statusNote?: string;
+  activePhase?: 'gemini' | 'ffmpeg' | 'local';
+  geminiWaitStartedAt?: number;
   error?: AgentRunError;
   createdAt: number;
   updatedAt: number;
@@ -272,6 +321,7 @@ export interface Project {
   title: string;
   format?: VideoFormat;
   type?: VideoType;
+  brief?: ProjectBrief;
   createdAt: number;
   updatedAt: number;
 }
@@ -285,6 +335,7 @@ export interface BaseMessage {
 export interface UserTextMessage extends BaseMessage {
   type: 'user_text';
   content: string;
+  mode?: AgentModeId;
   attachments?: AttachmentRef[];
 }
 
@@ -297,6 +348,16 @@ export interface AssistantEditUndoState {
   undone?: boolean;
 }
 
+export interface AssistantLengthAdjustState {
+  targetSeconds: number;
+  basis: string;
+  isMedia: boolean;
+  prompt: string;
+  referenceMediaIds?: string[];
+  mode?: AgentModeId;
+  adjustedApplied?: boolean;
+}
+
 export interface AssistantTextMessage extends BaseMessage {
   type: 'assistant_text';
   content: string;
@@ -306,6 +367,7 @@ export interface AssistantTextMessage extends BaseMessage {
   assumptions?: string[];
   debugInfo?: AgentDebugInfo;
   undoEdit?: AssistantEditUndoState;
+  lengthAdjust?: AssistantLengthAdjustState;
 }
 
 export interface SystemNoticeMessage extends BaseMessage {
@@ -450,6 +512,11 @@ export interface MediaVideoMessage extends BaseMessage {
   routerReason?: string;
   runId?: string;
   parentVideoId?: string;
+  mode?: AgentModeId;
+  durationBasis?: string;
+  voiceSynced?: boolean;
+  voiceCutsCount?: number;
+  qualityProfile?: 'draft' | 'high';
   debugInfo?: AgentDebugInfo;
 }
 

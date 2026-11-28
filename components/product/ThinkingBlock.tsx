@@ -87,6 +87,17 @@ function sanitizeDebugPayload(value: unknown): unknown {
   return value;
 }
 
+function formatEtaText(etaSeconds?: number): string | null {
+  if (etaSeconds === undefined || !Number.isFinite(etaSeconds) || etaSeconds <= 0) {
+    return null;
+  }
+  if (etaSeconds >= 60) {
+    const mins = Math.max(1, Math.round(etaSeconds / 60));
+    return `about ${mins} min left`;
+  }
+  return `~${Math.max(1, Math.round(etaSeconds))}s left`;
+}
+
 export function ThinkingBlock({
   run,
   isActive,
@@ -97,6 +108,7 @@ export function ThinkingBlock({
   const reducedMotion = useReducedMotion();
   const { showToast } = useToast();
   const [expanded, setExpanded] = useState(false);
+  const [openNotesSteps, setOpenNotesSteps] = useState<Set<string>>(() => new Set());
   const [liveNow, setLiveNow] = useState<number>(() => Date.now());
   const [copiedDebug, setCopiedDebug] = useState(false);
 
@@ -121,6 +133,11 @@ export function ThinkingBlock({
     ? computeRunElapsedMs(run, isActive ? liveNow : run.finishedAt ?? liveNow)
     : fallbackElapsedMs ?? 0;
 
+  const isGeminiPhase = run?.activePhase === 'gemini';
+  const geminiWaitMs = isGeminiPhase
+    ? Math.max(0, liveNow - (run.geminiWaitStartedAt ?? run.createdAt))
+    : 0;
+
   const totalSeconds = Math.max(1, Math.round(elapsedMs / 1000));
   const liveSecondsText =
     elapsedMs < 1000
@@ -136,13 +153,18 @@ export function ThinkingBlock({
   const activeLabel = activeStep?.label ?? 'Reading your request';
   const activeBusyLabel = !isActive
     ? activeLabel
-    : elapsedMs >= 60_000
-      ? "Google's model is slow right now. Consider switching to a faster model in Settings."
-      : elapsedMs >= 40_000
-        ? 'This is taking longer than usual. You can Stop and retry.'
-        : elapsedMs >= 20_000
-          ? "Still waiting for Google's model..."
-          : activeLabel;
+    : isGeminiPhase
+      ? geminiWaitMs >= 60_000
+        ? "Google's model is slow right now. Consider switching to a faster model in Settings."
+        : geminiWaitMs >= 40_000
+          ? 'This is taking longer than usual. You can Stop and retry.'
+          : geminiWaitMs >= 20_000
+            ? "Still waiting for Google's model..."
+            : activeLabel
+      : activeLabel;
+
+  const activeProgress = isActive ? activeStep?.progress : undefined;
+  const activeEtaText = formatEtaText(activeProgress?.etaSeconds);
 
   const usageRequests =
     run?.usage.requests ??
@@ -184,6 +206,18 @@ export function ThinkingBlock({
   if (!run && !fallbackDebugInfo && !hasDesignNotes) {
     return null;
   }
+
+  const toggleStepNotes = (stepId: string) => {
+    setOpenNotesSteps((prev) => {
+      const next = new Set(prev);
+      if (next.has(stepId)) {
+        next.delete(stepId);
+      } else {
+        next.add(stepId);
+      }
+      return next;
+    });
+  };
 
   const summaryLine = (() => {
     const parts: string[] = [];
@@ -269,8 +303,8 @@ export function ThinkingBlock({
         <span
           className={cn(
             'font-medium',
-            isActive && elapsedMs >= 20_000
-              ? elapsedMs >= 40_000
+            isActive && isGeminiPhase && geminiWaitMs >= 20_000
+              ? geminiWaitMs >= 40_000
                 ? 'leading-snug text-warning'
                 : 'leading-snug text-text-secondary'
               : 'truncate'
@@ -282,6 +316,7 @@ export function ThinkingBlock({
         {isActive && (
           <span className="shrink-0 font-mono text-[11px] text-text-muted tabular-nums">
             · {liveSecondsText}
+            {activeEtaText ? ` · ${activeEtaText}` : ''}
           </span>
         )}
 
@@ -292,7 +327,31 @@ export function ThinkingBlock({
         )}
       </button>
 
-      {isActive && !expanded && (runNotes.length > 0 || skippedNotes.length > 0) && (
+      {isActive && !expanded && activeProgress && (
+        <div className="mt-1.5 max-w-xs pl-5 space-y-1">
+          <div className="flex items-center justify-between gap-2 text-[11px] text-text-secondary">
+            <span className="truncate">{activeProgress.label}</span>
+            <span className="shrink-0 font-mono text-text-muted tabular-nums">
+              {activeProgress.percent !== undefined
+                ? `${Math.round(activeProgress.percent)}%`
+                : ''}
+              {activeProgress.detail ? ` · ${activeProgress.detail}` : ''}
+            </span>
+          </div>
+          {activeProgress.percent !== undefined && (
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
+              <div
+                className="h-full rounded-full bg-accent transition-[width] duration-200"
+                style={{
+                  width: `${Math.min(100, Math.max(0, activeProgress.percent))}%`,
+                }}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {isActive && !expanded && !activeProgress && (runNotes.length > 0 || skippedNotes.length > 0) && (
         <div className="mt-1 space-y-0.5 pl-5 text-[11px] text-text-muted">
           {(runNotes.length > 0 ? runNotes : skippedNotes)
             .slice(-2)
@@ -312,6 +371,9 @@ export function ThinkingBlock({
                 const StepIcon = STEP_ICONS[step.id] ?? Sparkles;
                 const dur = formatStepDuration(step.startedAt, step.finishedAt);
                 const stepNotes = step.subNotes ?? [];
+                const stepEta = formatEtaText(step.progress?.etaSeconds);
+                const isFinishedNotesCollapsed =
+                  step.status === 'done' && stepNotes.length > 0 && !openNotesSteps.has(step.id);
 
                 return (
                   <li key={step.id} className="space-y-1">
@@ -351,7 +413,62 @@ export function ThinkingBlock({
                       </div>
                     </div>
 
-                    {stepNotes.length > 0 && (
+                    {step.status === 'running' && step.progress && (
+                      <div className="pl-5.5 pr-1 space-y-1">
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-text-muted">
+                          <span className="truncate">
+                            {step.progress.label}
+                            {step.progress.detail ? ` (${step.progress.detail})` : ''}
+                          </span>
+                          <span className="shrink-0 font-mono tabular-nums">
+                            {step.progress.percent !== undefined
+                              ? `${Math.round(step.progress.percent)}%`
+                              : ''}
+                            {stepEta ? ` · ${stepEta}` : ''}
+                          </span>
+                        </div>
+                        {step.progress.percent !== undefined && (
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
+                            <div
+                              className="h-full rounded-full bg-accent transition-[width] duration-200"
+                              style={{
+                                width: `${Math.min(100, Math.max(0, step.progress.percent))}%`,
+                              }}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {stepNotes.length > 0 && step.status === 'done' && (
+                      <div className="pl-5.5">
+                        <button
+                          type="button"
+                          onClick={() => toggleStepNotes(step.id)}
+                          className="inline-flex items-center gap-1 text-[11px] text-text-muted hover:text-text-secondary cursor-pointer"
+                        >
+                          {isFinishedNotesCollapsed ? (
+                            <ChevronRight className="h-3 w-3" />
+                          ) : (
+                            <ChevronDown className="h-3 w-3" />
+                          )}
+                          <span>
+                            Notes ({stepNotes.length})
+                          </span>
+                        </button>
+                        {!isFinishedNotesCollapsed && (
+                          <div className="mt-1 space-y-0.5 text-[11px] text-text-muted">
+                            {stepNotes.map((sub, sIdx) => (
+                              <p key={sIdx} className="break-words">
+                                {sub}
+                              </p>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {stepNotes.length > 0 && step.status !== 'done' && (
                       <div className="space-y-0.5 pl-5.5 text-[11px] text-text-muted">
                         {stepNotes.map((sub, sIdx) => (
                           <p key={sIdx} className="break-words">

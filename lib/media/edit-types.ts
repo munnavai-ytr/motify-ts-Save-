@@ -3,7 +3,7 @@ import { z } from 'zod';
 export const EDIT_SPEC_VERSION = 2 as const;
 export const EDIT_SPEC_FPS = 30 as const;
 export const MAX_TIMELINE_SECONDS = 300;
-export const MAX_AV_TRACKS = 12;
+export const MAX_AV_TRACKS = 96;
 export const MAX_INPUT_VIDEO_BYTES = 300 * 1024 * 1024;
 
 export const EDIT_FORMATS = ['9:16', '16:9', '1:1'] as const;
@@ -11,6 +11,14 @@ export type EditFormat = (typeof EDIT_FORMATS)[number];
 
 export const VIDEO_FITS = ['cover', 'contain', 'blur'] as const;
 export type VideoFit = (typeof VIDEO_FITS)[number];
+
+export const STILL_MOTIONS = [
+  'zoom-in',
+  'zoom-out',
+  'pan-left',
+  'pan-right',
+] as const;
+export type StillMotion = (typeof STILL_MOTIONS)[number];
 
 export const CAPTION_POSITIONS = ['bottom', 'center'] as const;
 export type CaptionPosition = (typeof CAPTION_POSITIONS)[number];
@@ -54,6 +62,7 @@ export const VideoTrackSchema = z
     speed: z.number().finite().min(0.5).max(2).optional(),
     colorGrade: z.string().trim().optional(),
     fit: z.enum(VIDEO_FITS).optional(),
+    motion: z.enum(STILL_MOTIONS).optional(),
   })
   .refine((t) => t.outPoint > t.inPoint, {
     message: 'VideoTrack.outPoint must be greater than inPoint',
@@ -195,6 +204,11 @@ export const EDIT_SPEC_JSON_SCHEMA: Record<string, unknown> = {
           fit: {
             type: 'STRING',
             enum: [...VIDEO_FITS],
+            nullable: true,
+          },
+          motion: {
+            type: 'STRING',
+            enum: [...STILL_MOTIONS],
             nullable: true,
           },
           fadeIn: { type: 'NUMBER', nullable: true },
@@ -574,6 +588,7 @@ export function normalizeEditSpec(raw: unknown): NormalizeEditSpecResult {
         'speed',
         'colorGrade',
         'fit',
+        'motion',
         'fadeIn',
         'fadeOut',
         'loop',
@@ -710,4 +725,117 @@ export function normalizeEditSpec(raw: unknown): NormalizeEditSpecResult {
 
   return { ok: true, spec, warnings };
 }
+
+export function computeSpecDuration(spec: EditSpec): number {
+  let videoSum = 0;
+  let maxEnd = 0;
+  for (const track of spec.tracks) {
+    if (track.kind === 'video') {
+      const speed = track.speed ?? 1;
+      const dur = Math.max(0.05, (track.outPoint - track.inPoint) / speed);
+      videoSum += dur;
+      maxEnd = Math.max(maxEnd, track.startAt + dur);
+    } else if (track.kind === 'mg' || track.kind === 'overlay') {
+      maxEnd = Math.max(maxEnd, track.startAt + track.duration);
+    } else if (track.kind === 'audio' && track.outPoint !== undefined) {
+      maxEnd = Math.max(maxEnd, track.startAt + Math.max(0, track.outPoint - track.inPoint));
+    }
+  }
+  const actual = videoSum > 0 ? Math.max(videoSum, maxEnd) : Math.max(maxEnd, spec.totalSeconds);
+  return Math.min(MAX_TIMELINE_SECONDS, Math.round(actual * 10) / 10);
+}
+
+/**
+ * Recomputes true visual duration from placed tracks. If a video edit came out
+ * noticeably shorter (>10% under target) and unused clips/photos exist, appends
+ * them sequentially to reach targetSeconds before updating spec.totalSeconds.
+ */
+export function reconcileSpecDurationWithMedia(
+  spec: EditSpec,
+  targetSeconds: number,
+  availableVisuals: ReadonlyArray<{
+    mediaId: string;
+    kind: 'video' | 'image';
+    duration?: number;
+  }>,
+  hasVoiceover: boolean
+): { spec: EditSpec; actualSeconds: number; extended: boolean } {
+  let videoSum = 0;
+  const usedIds = new Set<string>();
+  for (const track of spec.tracks) {
+    if (track.kind === 'video') {
+      usedIds.add(track.mediaId);
+      const speed = track.speed ?? 1;
+      videoSum += Math.max(0.05, (track.outPoint - track.inPoint) / speed);
+    }
+  }
+
+  let extended = false;
+  const nextTracks = [...spec.tracks];
+
+  if (
+    targetSeconds > 0 &&
+    videoSum > 0 &&
+    videoSum < targetSeconds * 0.9 &&
+    nextTracks.filter((t) => t.kind === 'video' || t.kind === 'audio').length < MAX_AV_TRACKS
+  ) {
+    const unused = availableVisuals.filter((v) => !usedIds.has(v.mediaId));
+    const motionCycle: readonly StillMotion[] = [
+      'zoom-in',
+      'zoom-out',
+      'pan-left',
+      'pan-right',
+    ];
+    let idx = 0;
+    for (const item of unused) {
+      if (videoSum >= targetSeconds * 0.95) break;
+      const avCount = nextTracks.filter(
+        (t) => t.kind === 'video' || t.kind === 'audio'
+      ).length;
+      if (avCount >= MAX_AV_TRACKS) break;
+
+      const remaining = Math.max(1.5, targetSeconds - videoSum);
+      const maxDur =
+        item.kind === 'image'
+          ? Math.min(4.5, remaining)
+          : Math.min(Math.max(1.5, (item.duration ?? 4) - 0.2), remaining, 8);
+      if (maxDur < 0.8) continue;
+
+      const startAt = roundTime(videoSum);
+      const outPoint = roundTime(maxDur);
+      nextTracks.push({
+        kind: 'video',
+        mediaId: item.mediaId,
+        startAt,
+        inPoint: 0,
+        outPoint,
+        speed: 1,
+        fit: 'cover',
+        ...(hasVoiceover ? { volume: 0 } : {}),
+        ...(item.kind === 'image'
+          ? { motion: motionCycle[idx % motionCycle.length] }
+          : {}),
+      });
+      videoSum += outPoint;
+      idx += 1;
+      extended = true;
+    }
+  }
+
+  const finalDuration =
+    videoSum > 0
+      ? Math.min(MAX_TIMELINE_SECONDS, Math.max(1, Math.round(videoSum * 10) / 10))
+      : spec.totalSeconds;
+
+  return {
+    spec: {
+      ...spec,
+      totalSeconds: finalDuration,
+      tracks: nextTracks,
+    },
+    actualSeconds: finalDuration,
+    extended,
+  };
+}
+
 

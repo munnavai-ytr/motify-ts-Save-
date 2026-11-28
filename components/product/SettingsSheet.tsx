@@ -8,6 +8,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  Info,
   Monitor,
   Moon,
   RefreshCw,
@@ -15,6 +16,7 @@ import {
   Sun,
   Trash2,
 } from 'lucide-react';
+import { AGENT_MODES } from '@/lib/agent/modes';
 import {
   APP_NAME,
   APP_VERSION,
@@ -202,6 +204,7 @@ export function SettingsSheet({
   const [confirmRemoveKey, setConfirmRemoveKey] = useState(false);
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
   const [deletingData, setDeletingData] = useState(false);
+  const [expandedModeExample, setExpandedModeExample] = useState<string | null>(null);
   const [fallbackAutoBuild, setFallbackAutoBuild] = useState<boolean>(() =>
     typeof window !== 'undefined' ? getStoredAutoBuild() : true
   );
@@ -904,6 +907,60 @@ export function SettingsSheet({
                   );
                 })}
               </div>
+            </div>
+
+            <div className="space-y-2.5 rounded-[12px] border border-border bg-surface-2/60 p-3.5">
+              <div className="space-y-0.5">
+                <p className="text-sm font-medium text-text">How modes work</p>
+                <p className="text-[11px] leading-relaxed text-text-muted">
+                  Type <span className="font-mono text-text">@</span> in chat or tap the <span className="font-mono text-text">@</span> button to guide a single message.
+                </p>
+              </div>
+              <ul className="space-y-1.5">
+                {AGENT_MODES.map((mode) => {
+                  const showExample = expandedModeExample === mode.id;
+                  return (
+                    <li
+                      key={mode.id}
+                      className="rounded-[10px] border border-border/80 bg-surface-1 px-2.5 py-2"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono text-xs font-semibold text-accent">
+                              {mode.handle}
+                            </span>
+                            <span className="text-xs font-medium text-text">
+                              {mode.shortLabel}
+                            </span>
+                          </div>
+                          <p className="text-[11px] leading-snug text-text-muted">
+                            {mode.label}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          aria-label={`Toggle example for ${mode.handle}`}
+                          aria-expanded={showExample}
+                          onClick={() =>
+                            setExpandedModeExample((prev) =>
+                              prev === mode.id ? null : mode.id
+                            )
+                          }
+                          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] text-text-muted hover:bg-surface-2 hover:text-text transition-colors cursor-pointer"
+                        >
+                          <Info className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      {showExample && (
+                        <p className="mt-1.5 rounded-[8px] bg-surface-2 px-2 py-1.5 font-mono text-[11px] leading-snug text-text-secondary break-words">
+                          {mode.example}
+                        </p>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
             </div>
           </section>
 

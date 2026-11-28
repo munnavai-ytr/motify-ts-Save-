@@ -4,9 +4,11 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  AtSign,
   Check,
   ChevronDown,
   Copy,
+  Info,
   Paperclip,
   Plus,
   RotateCcw,
@@ -16,6 +18,12 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { useIsMobile } from '@/hooks/use-mobile';
+import {
+  filterAgentModes,
+  formatModeTag,
+  getModeDef,
+  type AgentModeId,
+} from '@/lib/agent/modes';
 import { createDbId } from '@/lib/db';
 import {
   classifyAttachmentFile,
@@ -25,6 +33,7 @@ import {
 } from '@/lib/media/process';
 import type {
   AgentRun,
+  AssistantTextMessage,
   ChatMessage,
   ErrorMessage,
   FormatPreference,
@@ -72,7 +81,8 @@ interface ChatPanelProps {
   onCancelBusyRetry?: () => void;
   onSendMessage: (
     content: string,
-    attachments: Array<Omit<MediaRecord, 'projectId'>>
+    attachments: Array<Omit<MediaRecord, 'projectId'>>,
+    mode?: AgentModeId
   ) => Promise<boolean>;
   onStopThinking: () => void;
   onCancelQueued: (draftId: string) => void;
@@ -80,7 +90,13 @@ interface ChatPanelProps {
   onRetryAssistantTurn: (assistantMessageId: string) => void;
   onRetryError: (message: ErrorMessage | RunErrorMessage) => void;
   onUndoEdit?: (assistantMessageId: string) => void;
+  onSelectAssistantOption?: (messageId: string, option: string) => void;
+  onAdjustLength?: (
+    message: AssistantTextMessage,
+    direction: 'shorter' | 'longer'
+  ) => void;
   onRequestMediaEdit?: (message: MediaVideoMessage) => void;
+  onHighQualityRender?: (message: MediaVideoMessage) => void;
   hasBackupModel?: boolean;
   onOpenSettings?: () => void;
   formatPreference?: FormatPreference;
@@ -239,7 +255,10 @@ export function ChatPanel({
   onRetryAssistantTurn,
   onRetryError,
   onUndoEdit,
+  onSelectAssistantOption,
+  onAdjustLength,
   onRequestMediaEdit,
+  onHighQualityRender,
   hasBackupModel = false,
   onOpenSettings,
   formatPreference = 'auto',
@@ -250,6 +269,19 @@ export function ChatPanel({
   const { showToast } = useToast();
 
   const [input, setInput] = useState('');
+  const [selectedMode, setSelectedMode] = useState<AgentModeId | undefined>(
+    undefined
+  );
+  const [modeMenuOpen, setModeMenuOpen] = useState(false);
+  const [modeQuery, setModeQuery] = useState('');
+  const [modeActiveIndex, setModeActiveIndex] = useState(0);
+  const [modeTriggerSource, setModeTriggerSource] = useState<
+    'typing' | 'button' | null
+  >(null);
+  const [atStartIndex, setAtStartIndex] = useState<number | null>(null);
+  const [expandedExampleModeId, setExpandedExampleModeId] =
+    useState<AgentModeId | null>(null);
+
   const [sending, setSending] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [formatMenuOpen, setFormatMenuOpen] = useState(false);
@@ -268,6 +300,7 @@ export function ChatPanel({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const plusBtnRef = useRef<HTMLButtonElement | null>(null);
   const formatMenuRef = useRef<HTMLDivElement | null>(null);
+  const modeMenuRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const isPinnedToBottomRef = useRef(true);
@@ -278,6 +311,12 @@ export function ChatPanel({
   const isThinking = activeRun !== null;
   const isBuildingVideo = buildingVideoMessageId !== null;
   const isBusy = isThinking || isBuildingVideo;
+
+  const filteredModes = filterAgentModes(modeQuery);
+  const clampedModeIndex =
+    filteredModes.length > 0
+      ? Math.min(modeActiveIndex, filteredModes.length - 1)
+      : 0;
 
   const readyAttachments = pendingAttachments
     .filter((item) => item.status === 'ready' && item.record)
@@ -299,20 +338,23 @@ export function ChatPanel({
   }, [focusComposerSignal]);
 
   useEffect(() => {
-    if (!formatMenuOpen) return;
+    if (!formatMenuOpen && !modeMenuOpen) return;
 
     const handlePointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
-      if (target && formatMenuRef.current?.contains(target)) {
-        return;
+      if (formatMenuOpen && target && !formatMenuRef.current?.contains(target)) {
+        setFormatMenuOpen(false);
       }
-      setFormatMenuOpen(false);
+      if (modeMenuOpen && target && !modeMenuRef.current?.contains(target)) {
+        setModeMenuOpen(false);
+      }
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         setFormatMenuOpen(false);
+        setModeMenuOpen(false);
       }
     };
 
@@ -322,7 +364,7 @@ export function ChatPanel({
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [formatMenuOpen]);
+  }, [formatMenuOpen, modeMenuOpen]);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
     isPinnedToBottomRef.current = true;
@@ -417,9 +459,54 @@ export function ChatPanel({
     el.style.height = `${Math.min(el.scrollHeight, maxHeight)}px`;
   };
 
+  const handlePickMode = useCallback(
+    (modeId: AgentModeId) => {
+      setSelectedMode(modeId);
+      if (modeTriggerSource === 'typing' && atStartIndex !== null) {
+        setInput((prev) => {
+          const before = prev.slice(0, atStartIndex);
+          const rest = prev.slice(atStartIndex);
+          const afterToken = rest.replace(/^@[a-zA-Z]*\s*/, '');
+          return `${before}${afterToken}`;
+        });
+      }
+      setModeMenuOpen(false);
+      setModeQuery('');
+      setModeTriggerSource(null);
+      setAtStartIndex(null);
+      setExpandedExampleModeId(null);
+      window.requestAnimationFrame(() => {
+        resizeTextarea(textareaRef.current);
+        textareaRef.current?.focus();
+      });
+    },
+    [atStartIndex, modeTriggerSource]
+  );
+
   const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-    setInput(e.target.value);
+    const nextValue = e.target.value;
+    setInput(nextValue);
     resizeTextarea(e.target);
+
+    const caret = e.target.selectionStart ?? nextValue.length;
+    const prefix = nextValue.slice(0, caret);
+    const match = prefix.match(/(?:^|\s)@([a-zA-Z]*)$/);
+    if (match) {
+      const query = match[1];
+      const offsetInMatch = match[0].indexOf('@');
+      const tokenStart = prefix.length - match[0].length + offsetInMatch;
+      setMenuOpen(false);
+      setFormatMenuOpen(false);
+      setModeMenuOpen(true);
+      setModeQuery(query);
+      setModeActiveIndex(0);
+      setModeTriggerSource('typing');
+      setAtStartIndex(tokenStart);
+    } else if (modeTriggerSource === 'typing') {
+      setModeMenuOpen(false);
+      setModeTriggerSource(null);
+      setAtStartIndex(null);
+    }
   };
 
   const enqueueFiles = useCallback(
@@ -572,11 +659,17 @@ export function ChatPanel({
     if (!hasDraftToSend || sending || hasProcessingAttachments) return;
 
     const attachmentsToSend = [...readyAttachments];
+    const modeToSend = selectedMode;
     setSending(true);
     try {
-      const accepted = await onSendMessage(trimmed, attachmentsToSend);
+      const accepted = await onSendMessage(trimmed, attachmentsToSend, modeToSend);
       if (accepted) {
         setInput('');
+        setSelectedMode(undefined);
+        setModeMenuOpen(false);
+        setModeQuery('');
+        setModeTriggerSource(null);
+        setAtStartIndex(null);
         setPendingAttachments([]);
         if (textareaRef.current) {
           textareaRef.current.style.height = 'auto';
@@ -590,6 +683,46 @@ export function ChatPanel({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (modeMenuOpen && filteredModes.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setModeActiveIndex((prev) => (prev + 1) % filteredModes.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setModeActiveIndex(
+          (prev) => (prev - 1 + filteredModes.length) % filteredModes.length
+        );
+        return;
+      }
+      if (
+        (e.key === 'Enter' || e.key === 'Tab') &&
+        !e.shiftKey &&
+        !e.nativeEvent.isComposing
+      ) {
+        e.preventDefault();
+        handlePickMode(filteredModes[clampedModeIndex].id);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setModeMenuOpen(false);
+        return;
+      }
+    }
+
+    if (
+      e.key === 'Backspace' &&
+      selectedMode &&
+      input.length === 0 &&
+      (e.currentTarget.selectionStart ?? 0) === 0
+    ) {
+      e.preventDefault();
+      setSelectedMode(undefined);
+      return;
+    }
+
     if (isMobile) return;
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
@@ -616,7 +749,14 @@ export function ChatPanel({
         return (
           <div key={message.id} className="flex justify-end">
             <div className="flex max-w-[85%] flex-col items-end gap-2">
-              <div className="rounded-[16px] rounded-br-[4px] bg-accent px-4 py-2.5 text-sm leading-relaxed text-accent-fg space-y-2.5">
+              <div className="rounded-[16px] rounded-br-[4px] bg-accent px-4 py-2.5 text-sm leading-relaxed text-accent-fg space-y-2">
+                {message.mode && (
+                  <div>
+                    <span className="inline-block rounded-[6px] bg-black/20 px-1.5 py-0.5 font-mono text-[11px] font-medium">
+                      {formatModeTag(message.mode)}
+                    </span>
+                  </div>
+                )}
                 {message.content.trim().length > 0 && (
                   <p dir="auto" className="whitespace-pre-wrap break-words">
                     {message.content}
@@ -646,6 +786,12 @@ export function ChatPanel({
       case 'assistant_text': {
         const linkedRun = message.runId ? runsById[message.runId] ?? null : null;
         const animateNow = shouldAnimateMessage(message);
+        const options = (message.options ?? []).slice(0, 4);
+        const showLengthChips =
+          Boolean(message.lengthAdjust) &&
+          !message.lengthAdjust?.adjustedApplied &&
+          Boolean(onAdjustLength);
+
         return (
           <div key={message.id} className="flex flex-col items-start">
             <div className="w-full max-w-full">
@@ -660,6 +806,52 @@ export function ChatPanel({
                 text={message.content}
                 shouldAnimate={animateNow}
               />
+
+              {options.length > 0 && (
+                <div className="mt-2.5 flex flex-wrap gap-1.5">
+                  {options.map((option) => {
+                    const isPicked = message.answeredOption === option;
+                    return (
+                      <button
+                        key={option}
+                        type="button"
+                        disabled={isBusy || sending || Boolean(message.answeredOption)}
+                        onClick={() => onSelectAssistantOption?.(message.id, option)}
+                        className={cn(
+                          'inline-flex min-h-[34px] items-center rounded-[10px] border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer disabled:cursor-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
+                          isPicked
+                            ? 'border-accent bg-accent/15 text-accent'
+                            : 'border-border bg-surface-1 text-text hover:border-accent/50 hover:bg-surface-2 disabled:opacity-50'
+                        )}
+                      >
+                        {option}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {showLengthChips && message.lengthAdjust && (
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isBusy || sending}
+                    onClick={() => onAdjustLength?.(message, 'shorter')}
+                    className="inline-flex min-h-[30px] items-center rounded-[9px] border border-border bg-surface-1 px-2.5 py-1 text-xs font-medium text-text-secondary hover:border-accent/50 hover:text-text transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                  >
+                    Shorter
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy || sending}
+                    onClick={() => onAdjustLength?.(message, 'longer')}
+                    className="inline-flex min-h-[30px] items-center rounded-[9px] border border-border bg-surface-1 px-2.5 py-1 text-xs font-medium text-text-secondary hover:border-accent/50 hover:text-text transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                  >
+                    Longer
+                  </button>
+                </div>
+              )}
+
               <AssistantActions
                 textToCopy={message.content}
                 retryDisabled={isBusy}
@@ -733,6 +925,8 @@ export function ChatPanel({
             key={message.id}
             message={message}
             autoLoad={message.id === latestMediaVideoId}
+            disabled={isBusy || sending}
+            onHighQualityRender={onHighQualityRender}
             onRequestEdit={(target) => {
               onRequestMediaEdit?.(target);
               window.requestAnimationFrame(() => {
@@ -872,6 +1066,13 @@ export function ChatPanel({
             {queuedDrafts.map((draft) => (
               <div key={draft.id} className="flex justify-end">
                 <div className="max-w-[85%] rounded-[16px] rounded-br-[4px] border border-accent/40 bg-accent/80 px-4 py-2.5 text-sm text-accent-fg space-y-2">
+                  {draft.mode && (
+                    <div>
+                      <span className="inline-block rounded-[6px] bg-black/20 px-1.5 py-0.5 font-mono text-[11px] font-medium">
+                        {formatModeTag(draft.mode)}
+                      </span>
+                    </div>
+                  )}
                   {draft.text && (
                     <p dir="auto" className="whitespace-pre-wrap break-words">
                       {draft.text}
@@ -949,12 +1150,32 @@ export function ChatPanel({
             onRemove={handleRemovePending}
           />
 
+          {selectedMode && (
+            <div className="flex items-center gap-2 px-2.5 pt-2">
+              <span className="inline-flex items-center gap-1 rounded-[8px] border border-accent/40 bg-accent/12 px-2 py-0.5 text-xs font-medium text-accent">
+                <span className="font-mono">{getModeDef(selectedMode).handle}</span>
+                <button
+                  type="button"
+                  aria-label={`Remove ${getModeDef(selectedMode).handle} mode`}
+                  onClick={() => setSelectedMode(undefined)}
+                  className="inline-flex h-4 w-4 items-center justify-center rounded-full hover:bg-accent/20 cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+              <span className="truncate text-[11px] text-text-muted">
+                Applies to this message
+              </span>
+            </div>
+          )}
+
           <div className="flex items-end gap-1.5 p-1.5">
             <button
               ref={plusBtnRef}
               type="button"
               onClick={() => {
                 setFormatMenuOpen(false);
+                setModeMenuOpen(false);
                 setMenuOpen((prev) => !prev);
               }}
               aria-label={menuOpen ? 'Close attachment menu' : 'Add attachment'}
@@ -975,6 +1196,7 @@ export function ChatPanel({
                 type="button"
                 onClick={() => {
                   setMenuOpen(false);
+                  setModeMenuOpen(false);
                   setFormatMenuOpen((prev) => !prev);
                 }}
                 aria-label="Video aspect ratio format"
@@ -1056,6 +1278,118 @@ export function ChatPanel({
                         </button>
                       );
                     })}
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
+
+            <div ref={modeMenuRef} className="mb-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  setFormatMenuOpen(false);
+                  setModeQuery('');
+                  setModeTriggerSource('button');
+                  setAtStartIndex(null);
+                  setModeActiveIndex(0);
+                  setModeMenuOpen((prev) => !prev);
+                }}
+                aria-label="Choose @ mode"
+                aria-haspopup="listbox"
+                aria-expanded={modeMenuOpen}
+                className={cn(
+                  'inline-flex h-8 w-8 items-center justify-center rounded-[9px] border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent',
+                  selectedMode
+                    ? 'border-accent/40 bg-accent/12 text-accent hover:bg-accent/18'
+                    : 'border-border bg-surface-1/70 text-text-muted hover:bg-surface-1 hover:text-text'
+                )}
+              >
+                <AtSign className="h-3.5 w-3.5" />
+              </button>
+
+              <AnimatePresence>
+                {modeMenuOpen && (
+                  <motion.div
+                    role="listbox"
+                    aria-label="Agent modes"
+                    initial={
+                      reducedMotion
+                        ? { opacity: 1 }
+                        : { opacity: 0, scale: 0.96, y: 6 }
+                    }
+                    animate={{ opacity: 1, scale: 1, y: 0 }}
+                    exit={
+                      reducedMotion
+                        ? { opacity: 0 }
+                        : { opacity: 0, scale: 0.96, y: 4 }
+                    }
+                    transition={{ duration: reducedMotion ? 0 : 0.14 }}
+                    className="absolute bottom-full left-0 right-0 sm:right-auto sm:w-[360px] z-40 mb-2 max-h-[280px] overflow-y-auto rounded-[12px] border border-border bg-surface-1 p-1.5 shadow-xl"
+                  >
+                    {filteredModes.length === 0 ? (
+                      <div className="px-3 py-2 text-xs text-text-muted">
+                        No modes matching &quot;@{modeQuery}&quot;
+                      </div>
+                    ) : (
+                      <div className="space-y-0.5">
+                        {filteredModes.map((mode, idx) => {
+                          const isHighlighted = idx === clampedModeIndex;
+                          const isSelected = selectedMode === mode.id;
+                          const showExample = expandedExampleModeId === mode.id;
+                          return (
+                            <div
+                              key={mode.id}
+                              className={cn(
+                                'rounded-[9px] transition-colors',
+                                isHighlighted ? 'bg-surface-2' : 'hover:bg-surface-2/70'
+                              )}
+                            >
+                              <div className="flex items-start gap-1">
+                                <button
+                                  type="button"
+                                  role="option"
+                                  aria-selected={isSelected}
+                                  onClick={() => handlePickMode(mode.id)}
+                                  className="flex min-w-0 flex-1 flex-col items-start gap-0.5 px-2.5 py-2 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent rounded-[9px]"
+                                >
+                                  <span className="flex items-center gap-1.5 text-xs">
+                                    <span className="font-mono font-semibold text-accent">
+                                      {mode.handle}
+                                    </span>
+                                    {isSelected && (
+                                      <Check className="h-3 w-3 text-accent" />
+                                    )}
+                                  </span>
+                                  <span className="text-[11px] leading-snug text-text-secondary">
+                                    {mode.label}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Example for ${mode.handle}`}
+                                  aria-expanded={showExample}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setExpandedExampleModeId((prev) =>
+                                      prev === mode.id ? null : mode.id
+                                    );
+                                  }}
+                                  className="mt-1.5 mr-1 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] text-text-muted hover:bg-surface-1 hover:text-text cursor-pointer"
+                                >
+                                  <Info className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                              {showExample && (
+                                <p className="mx-2.5 mb-2 rounded-[7px] bg-surface-1 px-2 py-1.5 font-mono text-[11px] leading-snug text-text-muted break-words">
+                                  {mode.example}
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </motion.div>
                 )}
               </AnimatePresence>

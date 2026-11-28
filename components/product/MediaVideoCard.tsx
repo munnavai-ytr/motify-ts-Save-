@@ -10,12 +10,16 @@ import {
   Download,
   Film,
   Loader2,
+  Mic,
   Pencil,
   Play,
+  Sparkles,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { useToast } from '@/components/ui/Toast';
+import { formatClockDuration } from '@/lib/agent/duration';
+import { formatModeTag } from '@/lib/agent/modes';
 import { getMediaRecord } from '@/lib/db';
 import { formatBytes } from '@/lib/media/process';
 import type { MediaVideoMessage } from '@/lib/types';
@@ -28,7 +32,9 @@ import {
 interface MediaVideoCardProps {
   message: MediaVideoMessage;
   autoLoad?: boolean;
+  disabled?: boolean;
   onRequestEdit?: (message: MediaVideoMessage) => void;
+  onHighQualityRender?: (message: MediaVideoMessage) => void;
 }
 
 function sanitizeDebugPayload(value: unknown): unknown {
@@ -61,7 +67,9 @@ function sanitizeDebugPayload(value: unknown): unknown {
 export function MediaVideoCard({
   message,
   autoLoad = true,
+  disabled = false,
   onRequestEdit,
+  onHighQualityRender,
 }: MediaVideoCardProps) {
   const playerId = useId();
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -241,6 +249,11 @@ export function MediaVideoCard({
   };
 
   const isHybrid = message.editSpec.tracks.some((t) => t.kind === 'mg');
+  const videoTrackCount = message.editSpec.tracks.filter(
+    (t) => t.kind === 'video'
+  ).length;
+  const clipCount =
+    videoTrackCount > 0 ? videoTrackCount : message.usedMediaIds.length;
 
   const aspectClass =
     message.format === '9:16'
@@ -256,26 +269,58 @@ export function MediaVideoCard({
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 space-y-1">
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <span className="font-mono text-[11px] font-medium text-text-muted tabular-nums">
               Video v{message.version}
             </span>
             <Badge variant="default">{message.format}</Badge>
-            <Badge variant="accent">{message.durationSec.toFixed(1)}s</Badge>
+            <Badge variant="accent">
+              {formatClockDuration(message.durationSec)}
+            </Badge>
             <Badge variant="default">
               {isHybrid ? 'Hybrid Edit' : 'Media Edit'}
             </Badge>
+            {message.mode && (
+              <Badge variant="default">{formatModeTag(message.mode)}</Badge>
+            )}
+            {message.voiceSynced && (
+              <Badge variant="success">
+                <Mic className="h-3 w-3" />
+                <span>Synced to your voice</span>
+              </Badge>
+            )}
+            {message.qualityProfile === 'draft' && (
+              <Badge variant="warning">Draft</Badge>
+            )}
           </div>
           <p dir="auto" className="text-xs font-medium text-text leading-snug">
             {message.brief}
           </p>
+          {message.durationBasis && (
+            <p className="text-[11px] text-text-muted">
+              Length: {formatClockDuration(message.durationSec)} ({message.durationBasis})
+            </p>
+          )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex flex-wrap shrink-0 items-center gap-1.5">
+          {message.qualityProfile === 'draft' && onHighQualityRender && (
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={disabled}
+              onClick={() => onHighQualityRender(message)}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>High quality</span>
+            </Button>
+          )}
+
           {onRequestEdit && (
             <Button
               variant="secondary"
               size="sm"
+              disabled={disabled}
               onClick={() => onRequestEdit(message)}
             >
               <Pencil className="h-3.5 w-3.5" />
@@ -364,8 +409,8 @@ export function MediaVideoCard({
         <span className="inline-flex items-center gap-1.5 tabular-nums">
           <Film className="h-3.5 w-3.5 shrink-0" />
           <span>
-            {message.usedMediaIds.length}{' '}
-            {message.usedMediaIds.length === 1 ? 'clip' : 'clips'} · 30 fps
+            {clipCount}{' '}
+            {clipCount === 1 ? 'clip' : 'clips'} · 30 fps
             {videoSizeBytes !== null ? ` · ${formatBytes(videoSizeBytes)}` : ''}
           </span>
         </span>

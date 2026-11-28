@@ -13,16 +13,26 @@ import { useOnlineStatus } from '@/hooks/use-online';
 import { useVisualViewportHeight } from '@/hooks/use-visual-viewport';
 import { buildMultimodalTurnParts } from '@/lib/agent/context';
 import {
+  adjustDurationTarget,
+  formatClockDuration,
+  planDuration,
+} from '@/lib/agent/duration';
+import {
   buildLocalGreetingReply,
   isBengaliText,
   isBuildIntent,
   isPureGreeting,
+  understandTurn,
+  type IntentAttachmentSummary,
+  type TurnIntent,
 } from '@/lib/agent/intent';
 import {
+  analyzeReferenceMediaOnly,
   runMediaTurn,
   type MediaUsageDelta,
 } from '@/lib/agent/media-executor';
 import { routeTurn, type RouteTurnResult } from '@/lib/agent/media-router';
+import { parseModePrefix, type AgentModeId } from '@/lib/agent/modes';
 import {
   appendRunSubNote,
   appendStepSubNote,
@@ -32,6 +42,8 @@ import {
   normalizeInterruptedRuns,
   persistRun,
   withRunFinalState,
+  withRunPhase,
+  withStepProgress,
   withStepStatus,
 } from '@/lib/agent/runs';
 import {
@@ -40,13 +52,14 @@ import {
   RETRYING_ON_BACKUP_MODEL_NOTE,
 } from '@/lib/ai/animator';
 import { runDirectorTurn } from '@/lib/ai/director';
-import { isAbortError } from '@/lib/ai/gemini-client';
+import { buildThinkingConfig, isAbortError } from '@/lib/ai/gemini-client';
 import {
   GeminiRequestError,
   type GeminiErrorKind,
 } from '@/lib/ai/gemini-errors';
+import { callGeminiWithPolicy } from '@/lib/ai/gemini-policy';
 import { applyOpsToPlan } from '@/lib/ai/plan-edit';
-import { validatePlanTotalDuration } from '@/lib/ai/plan-schema';
+import { getTotalDuration, validatePlanTotalDuration } from '@/lib/ai/plan-schema';
 import { compileComponent, type CompiledComponentType } from '@/lib/compile';
 import {
   addMessage,
@@ -60,6 +73,7 @@ import {
   getMediaRecordsByIds,
   listMessages,
   listProjectMedia,
+  markAssistantOptionAnswered,
   listProjectsWithMessageCounts,
   putMediaRecord,
   putMediaRecords,
@@ -67,8 +81,10 @@ import {
   saveNewVideoBuildTurn,
   savePlanTurn,
   updateKitVideoSpecInPlace,
+  updateMediaRoles,
   updateMessage,
   updateProject,
+  updateProjectBrief,
 } from '@/lib/db';
 import { listGeminiModels, type GeminiModel } from '@/lib/gemini';
 import {
@@ -101,6 +117,7 @@ import type {
   AgentRun,
   AssistantTextMessage,
   AttachmentRef,
+  AwaitingAssetKind,
   ChatMessage,
   ErrorMessage,
   FormatPreference,
@@ -110,6 +127,8 @@ import type {
   MediaVideoMessage,
   PlanMessage,
   Project,
+  ProjectBrief,
+  ProjectReferenceStyle,
   QueuedMessageDraft,
   RunErrorMessage,
   RunStepId,
@@ -174,11 +193,139 @@ interface PendingBusyRetryTask {
   userPrompt: string;
   mediaRecords: MediaRecord[];
   userMessageId: string;
+  agentMode?: AgentModeId;
   route?: RouteTurnResult;
   existingIntroMsg?: AssistantTextMessage | null;
   nextAutoAttempt: number;
   retryAt: number;
   isBengali: boolean;
+}
+
+function toIntentSummaries(
+  records: ReadonlyArray<MediaRecord>
+): IntentAttachmentSummary[] {
+  return records.map((r) => ({
+    mediaId: r.id,
+    kind: r.kind,
+    name: r.name,
+    ...(typeof r.duration === 'number' ? { duration: r.duration } : {}),
+    ...(r.role ? { role: r.role } : {}),
+    ...(r.textContent ? { textSnippet: r.textContent.slice(0, 220) } : {}),
+  }));
+}
+
+function filterOutRenderedArtifacts(
+  records: ReadonlyArray<MediaRecord>,
+  conversationMessages: ReadonlyArray<ChatMessage>
+): MediaRecord[] {
+  const renderedIds = new Set<string>();
+  for (const m of conversationMessages) {
+    if (isMediaVideoMessage(m)) {
+      renderedIds.add(m.mediaBlobKey);
+      if (m.thumbnailMediaKey) {
+        renderedIds.add(m.thumbnailMediaKey);
+      }
+    }
+  }
+  return records.filter((rec) => !renderedIds.has(rec.id));
+}
+
+function formatReferenceStyleNote(style?: ProjectReferenceStyle): string {
+  if (!style) return '';
+  const parts: string[] = [];
+  if (style.overallMood) parts.push(`mood: ${style.overallMood}`);
+  if (style.colorGrade) parts.push(`color: ${style.colorGrade}`);
+  if (style.pacing !== undefined) parts.push(`pacing: ${style.pacing} cuts/sec`);
+  if (style.transitionStyle) parts.push(`transitions: ${style.transitionStyle}`);
+  if (style.textStyle) parts.push(`text style: ${style.textStyle}`);
+  return parts.join(', ');
+}
+
+function buildMediaRouteFromIntent(params: {
+  intentResult: TurnIntent;
+  allProjectMedia: ReadonlyArray<MediaRecord>;
+  currentAttachments: ReadonlyArray<MediaRecord>;
+  messages: ReadonlyArray<ChatMessage>;
+  projectBrief?: ProjectBrief;
+  userText: string;
+  agentMode?: AgentModeId;
+}): RouteTurnResult {
+  const refSet = new Set<string>(params.projectBrief?.referenceIds ?? []);
+  for (const rec of params.allProjectMedia) {
+    if (rec.role === 'reference') {
+      refSet.add(rec.id);
+    }
+  }
+  for (const [id, role] of Object.entries(params.intentResult.roles)) {
+    if (role === 'reference') {
+      refSet.add(id);
+    } else if (role !== 'unknown') {
+      refSet.delete(id);
+    }
+  }
+
+  const hasHybridCue =
+    /\b(?:intro|outro|title\s*(?:card|screen)?|titles?|lower[- ]?third|cta|call to action|motion graphics?|branding|opener|end screen)\b|ইন্ট্রো|আউট্রো|টাইটেল|মোশন গ্রাফিক্স/i.test(
+      params.userText
+    );
+
+  const latestMediaVideo =
+    [...params.messages]
+      .reverse()
+      .find((m): m is MediaVideoMessage => isMediaVideoMessage(m)) ?? null;
+
+  const isEditExisting =
+    Boolean(latestMediaVideo) &&
+    (params.intentResult.intent === 'edit_existing' ||
+      params.agentMode === 'sound' ||
+      (params.currentAttachments.length === 0 &&
+        params.intentResult.intent !== 'build_media'));
+
+  return {
+    route: hasHybridCue ? 'hybrid' : 'media',
+    reason: params.intentResult.reason,
+    useFootage: true,
+    referenceOnly: refSet.size > 0,
+    editExisting: isEditExisting,
+    ...(isEditExisting && latestMediaVideo
+      ? { targetMediaVideoId: latestMediaVideo.id }
+      : {}),
+    referenceMediaIds: Array.from(refSet),
+    usedAiClassifier: false,
+  };
+}
+
+function buildMediaResultSummary(params: {
+  durationSec: number;
+  basis: string;
+  voiceSynced: boolean;
+  voiceCutsCount: number;
+  qualityProfile: 'draft' | 'high';
+  isBn: boolean;
+}): string {
+  const durLabel = formatClockDuration(params.durationSec);
+  if (params.isBn) {
+    const base = `${params.basis} অনুযায়ী ${durLabel} দৈর্ঘ্যের ভিডিও তৈরি করেছি।`;
+    const voicePart =
+      params.voiceSynced && params.voiceCutsCount > 0
+        ? ` আপনার ভয়েসের সাথে ${params.voiceCutsCount}টি কাট সিঙ্ক করা হয়েছে।`
+        : '';
+    const draftPart =
+      params.qualityProfile === 'draft'
+        ? ' দ্রুত প্রিভিউর জন্য এটি ড্রাফট কোয়ালিটিতে রেন্ডার হয়েছে — চাইলে "High quality" বাটনে চাপ দিন।'
+        : '';
+    return `${base}${voicePart}${draftPart}`;
+  }
+  const base = `Made a ${durLabel} video based on ${params.basis}.`;
+  const voicePart =
+    params.voiceSynced && params.voiceCutsCount > 0
+      ? ` Synced ${params.voiceCutsCount} cuts to your voice.`
+      : '';
+  const draftPart =
+    params.qualityProfile === 'draft'
+      ? ' Rendered in fast draft quality — tap High quality on the video card when ready.'
+      : '';
+  return `${base}${voicePart}${draftPart}`;
 }
 
 function compileVideosFromMessages(
@@ -791,7 +938,12 @@ function WorkspaceShell() {
       userPrompt: string,
       mediaRecords: MediaRecord[],
       userMessageId: string,
-      options?: { autoBusyAttempt?: number }
+      options?: {
+        autoBusyAttempt?: number;
+        agentMode?: AgentModeId;
+        planOnly?: boolean;
+        targetSecondsOverride?: number;
+      }
     ) => Promise<void>) | null
   >(null);
 
@@ -806,6 +958,9 @@ function WorkspaceShell() {
       options?: {
         autoBusyAttempt?: number;
         existingIntroMsg?: AssistantTextMessage | null;
+        agentMode?: AgentModeId;
+        targetSecondsOverride?: number;
+        highQuality?: boolean;
       }
     ) => Promise<void>) | null
   >(null);
@@ -826,6 +981,7 @@ function WorkspaceShell() {
           {
             autoBusyAttempt: task.nextAutoAttempt,
             existingIntroMsg: task.existingIntroMsg ?? null,
+            agentMode: task.agentMode,
           }
         );
         return;
@@ -837,7 +993,11 @@ function WorkspaceShell() {
           task.userPrompt,
           task.mediaRecords,
           task.userMessageId,
-          { autoBusyAttempt: task.nextAutoAttempt }
+          {
+            autoBusyAttempt: task.nextAutoAttempt,
+            agentMode: task.agentMode,
+            planOnly: task.agentMode === 'plan',
+          }
         );
       }
     };
@@ -854,8 +1014,9 @@ function WorkspaceShell() {
 
   const dispatchUserTurnImmediate = useCallback(
     async (
-      content: string,
-      attachments: Array<Omit<MediaRecord, 'projectId'>>
+      rawContent: string,
+      attachments: Array<Omit<MediaRecord, 'projectId'>>,
+      explicitMode?: AgentModeId
     ): Promise<boolean> => {
       if (!effectiveApiKey) {
         return false;
@@ -866,6 +1027,10 @@ function WorkspaceShell() {
         showToast('Select a Gemini model in Settings first.', 'info');
         return false;
       }
+
+      const prefixParsed = parseModePrefix(rawContent);
+      const resolvedMode = explicitMode ?? prefixParsed.mode;
+      const content = explicitMode ? rawContent : prefixParsed.cleanText;
 
       let targetProject = activeProject;
       const existingMessages = messages;
@@ -928,15 +1093,21 @@ function WorkspaceShell() {
         projectId: targetProject.id,
         type: 'user_text',
         content,
+        ...(resolvedMode ? { mode: resolvedMode } : {}),
         ...(attachmentRefs.length > 0 ? { attachments: attachmentRefs } : {}),
       });
 
       const updatedHistory: ChatMessage[] = [...existingMessages, userMsg];
       setMessages(updatedHistory);
-
       await refreshProjectsList();
 
-      if (fullMediaRecords.length === 0 && isPureGreeting(content)) {
+      // Instant local greeting (zero runs/AI calls) when no brief or attachments exist
+      if (
+        fullMediaRecords.length === 0 &&
+        !targetProject.brief &&
+        (!resolvedMode || resolvedMode === 'agent') &&
+        isPureGreeting(content)
+      ) {
         const greetingReply = await addMessage({
           projectId: targetProject.id,
           type: 'assistant_text',
@@ -970,6 +1141,8 @@ function WorkspaceShell() {
 
       if (
         fullMediaRecords.length === 0 &&
+        !targetProject.brief &&
+        (!resolvedMode || resolvedMode === 'agent') &&
         !content.includes('?') &&
         planIsFresherThanMedia &&
         isBuildIntent(
@@ -1018,38 +1191,679 @@ function WorkspaceShell() {
 
       const targetProjectCaptured = targetProject;
       void (async () => {
-        const route = await routeTurn({
-          userText: content,
-          currentAttachments: attachmentRefs,
-          messages: existingMessages,
-          useMediaEnabled: useMedia,
-          apiKey: effectiveApiKey,
-          modelName: effectiveModel,
-          backupModelName: effectiveBackupModel || undefined,
-        });
+        const intakeController = new AbortController();
+        abortControllerRef.current = intakeController;
+        setThinkingStartedAt(Date.now());
 
-        if (route.route === 'media' || route.route === 'hybrid') {
-          if (executeMediaTurnRef.current) {
+        let intakeRun = withRunPhase(
+          withStepStatus(
+            createAgentRun({
+              projectId: targetProjectCaptured.id,
+              userMessageId: userMsg.id,
+              userPrompt: content,
+              hasAttachments: fullMediaRecords.length > 0,
+              modelName: effectiveModel,
+              requestedModelName: effectiveModel,
+            }),
+            'understand',
+            'running'
+          ),
+          'local'
+        );
+        setActiveRun(intakeRun);
+
+        const updateIntakeRun = (mutator: (prev: AgentRun) => AgentRun) => {
+          intakeRun = mutator(intakeRun);
+          if (
+            !intakeController.signal.aborted &&
+            activeProjectIdRef.current === targetProjectCaptured.id
+          ) {
+            setActiveRun(intakeRun);
+          }
+        };
+
+        const syncProjectsState = (updatedProj: Project) => {
+          setProjects((prev) =>
+            prev.map((p) => (p.id === updatedProj.id ? updatedProj : p))
+          );
+        };
+
+        try {
+          const rawProjectMedia = await listProjectMedia(targetProjectCaptured.id);
+          const allInputMedia = filterOutRenderedArtifacts(
+            rawProjectMedia,
+            existingMessages
+          );
+          const mergedById = new Map<string, MediaRecord>();
+          for (const rec of [...allInputMedia, ...fullMediaRecords]) {
+            mergedById.set(rec.id, rec);
+          }
+          const combinedProjectMedia = Array.from(mergedById.values());
+
+          const intentResult = await understandTurn({
+            userText: content,
+            mode: resolvedMode,
+            currentAttachments: toIntentSummaries(fullMediaRecords),
+            projectMedia: toIntentSummaries(combinedProjectMedia),
+            messages: existingMessages,
+            projectBrief: targetProjectCaptured.brief,
+            lastActivePlan: latestActivePlanMsg?.plan ?? null,
+            useMediaEnabled: useMedia,
+            apiKey: effectiveApiKey,
+            modelName: effectiveModel,
+            backupModelName: effectiveBackupModel || undefined,
+            signal: intakeController.signal,
+            onStatus: (ev) => {
+              if (ev.type === 'attempt') {
+                updateIntakeRun((r) =>
+                  withRunPhase(
+                    {
+                      ...r,
+                      modelName: ev.model,
+                      usedBackupModel: r.usedBackupModel || ev.isBackup,
+                    },
+                    'gemini'
+                  )
+                );
+              } else if (ev.type === 'waiting') {
+                updateIntakeRun((r) =>
+                  appendRunSubNote(r, 'Waiting for Google model...')
+                );
+              }
+            },
+          });
+
+          if (intakeController.signal.aborted) return;
+
+          if (intentResult.usage) {
+            updateIntakeRun((r) => ({
+              ...r,
+              modelName: intentResult.usage?.modelName ?? r.modelName,
+              usedBackupModel:
+                r.usedBackupModel || Boolean(intentResult.usage?.usedBackup),
+              usage: {
+                requests: r.usage.requests + (intentResult.usage?.requests ?? 0),
+                promptTokens:
+                  r.usage.promptTokens + (intentResult.usage?.promptTokens ?? 0),
+                outputTokens:
+                  r.usage.outputTokens + (intentResult.usage?.outputTokens ?? 0),
+                thoughtTokens:
+                  r.usage.thoughtTokens + (intentResult.usage?.thoughtTokens ?? 0),
+              },
+            }));
+            setSessionUsage((prev) => ({
+              requestsMade: prev.requestsMade + (intentResult.usage?.requests ?? 0),
+              promptTokens: prev.promptTokens + (intentResult.usage?.promptTokens ?? 0),
+              outputTokens: prev.outputTokens + (intentResult.usage?.outputTokens ?? 0),
+              thoughtTokens:
+                (prev.thoughtTokens ?? 0) + (intentResult.usage?.thoughtTokens ?? 0),
+            }));
+          }
+
+          // Persist inferred roles onto MediaRecords & cachedMediaById
+          if (Object.keys(intentResult.roles).length > 0) {
+            await updateMediaRoles(intentResult.roles);
+            for (const rec of combinedProjectMedia) {
+              const assigned = intentResult.roles[rec.id];
+              if (assigned) {
+                rec.role = assigned;
+              }
+            }
+            setCachedMediaById((prev) => {
+              const next = { ...prev };
+              for (const [id, role] of Object.entries(intentResult.roles)) {
+                if (next[id]) {
+                  next[id] = { ...next[id], role };
+                }
+              }
+              return next;
+            });
+          }
+
+          const isBn = isBengaliText(content);
+          const newlyAnnotatedRefs: AttachmentRef[] = attachmentRefs.map((ref) => {
+            const role = intentResult.roles[ref.mediaId];
+            return role ? { ...ref, role } : ref;
+          });
+          if (newlyAnnotatedRefs.length > 0 && userMsg.type === 'user_text') {
+            const updatedUserMsg: UserTextMessage = {
+              ...userMsg,
+              attachments: newlyAnnotatedRefs,
+            };
+            await updateMessage(updatedUserMsg);
+            if (activeProjectIdRef.current === targetProjectCaptured.id) {
+              setMessages((prev) =>
+                prev.map((m) => (m.id === updatedUserMsg.id ? updatedUserMsg : m))
+              );
+            }
+          }
+
+          const newReferenceIds = Object.entries(intentResult.roles)
+            .filter(([, role]) => role === 'reference')
+            .map(([id]) => id);
+          const mergedRefIds = Array.from(
+            new Set([
+              ...(targetProjectCaptured.brief?.referenceIds ?? []),
+              ...newReferenceIds,
+            ])
+          );
+
+          // ── REFERENCE ONLY ─────────────────────────────────────────────
+          if (intentResult.intent === 'reference_only') {
+            const visualRefs = combinedProjectMedia.filter(
+              (r) =>
+                (r.kind === 'video' || r.kind === 'image') &&
+                (mergedRefIds.includes(r.id) || r.role === 'reference')
+            );
+            const targetRefRecords =
+              visualRefs.length > 0
+                ? visualRefs
+                : fullMediaRecords.filter(
+                    (r) => r.kind === 'video' || r.kind === 'image'
+                  );
+
+            updateIntakeRun((r) =>
+              withRunPhase(
+                withStepStatus(
+                  withStepStatus(r, 'understand', 'done'),
+                  'analyze',
+                  'running',
+                  undefined,
+                  'Studying your reference style'
+                ),
+                'gemini'
+              )
+            );
+
+            let refSummaryLine = isBn
+              ? 'রেফারেন্স স্টাইল নোট করা হয়েছে।'
+              : 'Noted the visual reference style.';
+            let nextRefStyle: ProjectReferenceStyle | undefined =
+              targetProjectCaptured.brief?.referenceStyle;
+
+            if (targetRefRecords.length > 0) {
+              const refResult = await analyzeReferenceMediaOnly({
+                records: targetRefRecords,
+                apiKey: effectiveApiKey,
+                modelName: effectiveModel,
+                backupModelName: effectiveBackupModel || undefined,
+                signal: intakeController.signal,
+                onUsage: (delta) => {
+                  updateIntakeRun((r) => ({
+                    ...r,
+                    usage: {
+                      requests: r.usage.requests + delta.requestsMade,
+                      promptTokens: r.usage.promptTokens + delta.promptTokens,
+                      outputTokens: r.usage.outputTokens + delta.outputTokens,
+                      thoughtTokens: r.usage.thoughtTokens + delta.thoughtTokens,
+                    },
+                  }));
+                  setSessionUsage((prev) => ({
+                    requestsMade: prev.requestsMade + delta.requestsMade,
+                    promptTokens: prev.promptTokens + delta.promptTokens,
+                    outputTokens: prev.outputTokens + delta.outputTokens,
+                    thoughtTokens: (prev.thoughtTokens ?? 0) + delta.thoughtTokens,
+                  }));
+                },
+              });
+              nextRefStyle = refResult.referenceStyle;
+              refSummaryLine = refResult.summaryLine;
+            }
+
+            if (intakeController.signal.aborted) return;
+
+            const updatedProj = await updateProjectBrief(
+              targetProjectCaptured.id,
+              {
+                goal:
+                  intentResult.goal ??
+                  targetProjectCaptured.brief?.goal ??
+                  content,
+                awaiting: targetProjectCaptured.brief?.awaiting ?? [],
+                referenceIds:
+                  mergedRefIds.length > 0
+                    ? mergedRefIds
+                    : targetRefRecords.map((r) => r.id),
+                ...(nextRefStyle ? { referenceStyle: nextRefStyle } : {}),
+                updatedAt: Date.now(),
+              }
+            );
+            syncProjectsState(updatedProj);
+
+            const doneRun = withRunFinalState(
+              withStepStatus(
+                withStepStatus(intakeRun, 'analyze', 'done'),
+                'save',
+                'done'
+              ),
+              { status: 'done' }
+            );
+            await persistRun(doneRun);
+            setRunsById((prev) => ({ ...prev, [doneRun.id]: doneRun }));
+
+            const replyText = isBn
+              ? `রেফারেন্স স্টাইল স্টাডি করেছি: ${refSummaryLine}।\nএখনও কোনো ভিডিও বানাইনি—এবার আপনার ক্লিপ বা ছবি পাঠান অথবা কী বানাতে চান বলুন।`
+              : `Studied your reference style: ${refSummaryLine}.\nNo video built yet — send your clips/photos or tell me what to create next.`;
+
+            const assistantMsg = await addMessage({
+              projectId: targetProjectCaptured.id,
+              type: 'assistant_text',
+              content: replyText,
+              runId: doneRun.id,
+              createdAt: Math.max(Date.now(), userMsg.createdAt + 1),
+            });
+            if (activeProjectIdRef.current === targetProjectCaptured.id) {
+              setMessages((prev) => [...prev, assistantMsg]);
+            }
+            await refreshProjectsList();
+            return;
+          }
+
+          // ── HOLD (DEFERRED ASSETS) ─────────────────────────────────────
+          if (intentResult.intent === 'hold') {
+            let nextRefStyle = targetProjectCaptured.brief?.referenceStyle;
+            if (newReferenceIds.length > 0 && !nextRefStyle) {
+              const refRecs = combinedProjectMedia.filter((r) =>
+                newReferenceIds.includes(r.id)
+              );
+              if (refRecs.length > 0) {
+                updateIntakeRun((r) =>
+                  withRunPhase(
+                    withStepStatus(
+                      withStepStatus(r, 'understand', 'done'),
+                      'analyze',
+                      'running',
+                      undefined,
+                      'Studying your reference style'
+                    ),
+                    'gemini'
+                  )
+                );
+                const refResult = await analyzeReferenceMediaOnly({
+                  records: refRecs,
+                  apiKey: effectiveApiKey,
+                  modelName: effectiveModel,
+                  backupModelName: effectiveBackupModel || undefined,
+                  signal: intakeController.signal,
+                  onUsage: (delta) => {
+                    updateIntakeRun((r) => ({
+                      ...r,
+                      usage: {
+                        requests: r.usage.requests + delta.requestsMade,
+                        promptTokens: r.usage.promptTokens + delta.promptTokens,
+                        outputTokens: r.usage.outputTokens + delta.outputTokens,
+                        thoughtTokens: r.usage.thoughtTokens + delta.thoughtTokens,
+                      },
+                    }));
+                    setSessionUsage((prev) => ({
+                      requestsMade: prev.requestsMade + delta.requestsMade,
+                      promptTokens: prev.promptTokens + delta.promptTokens,
+                      outputTokens: prev.outputTokens + delta.outputTokens,
+                      thoughtTokens: (prev.thoughtTokens ?? 0) + delta.thoughtTokens,
+                    }));
+                  },
+                });
+                nextRefStyle = refResult.referenceStyle;
+              }
+            }
+
+            if (intakeController.signal.aborted) return;
+
+            const savedAwaiting: AwaitingAssetKind[] =
+              intentResult.awaiting ??
+              targetProjectCaptured.brief?.awaiting ??
+              [];
+
+            const updatedProj = await updateProjectBrief(
+              targetProjectCaptured.id,
+              {
+                goal:
+                  intentResult.goal ??
+                  targetProjectCaptured.brief?.goal ??
+                  content,
+                awaiting: savedAwaiting,
+                referenceIds: mergedRefIds,
+                ...(nextRefStyle ? { referenceStyle: nextRefStyle } : {}),
+                buildWhenReady: true,
+                updatedAt: Date.now(),
+              }
+            );
+            syncProjectsState(updatedProj);
+
+            const doneRun = withRunFinalState(
+              withStepStatus(intakeRun, 'understand', 'done'),
+              { status: 'done' }
+            );
+            await persistRun(doneRun);
+            setRunsById((prev) => ({ ...prev, [doneRun.id]: doneRun }));
+
+            const assistantMsg = await addMessage({
+              projectId: targetProjectCaptured.id,
+              type: 'assistant_text',
+              content: intentResult.reply,
+              runId: doneRun.id,
+              createdAt: Math.max(Date.now(), userMsg.createdAt + 1),
+            });
+            if (activeProjectIdRef.current === targetProjectCaptured.id) {
+              setMessages((prev) => [...prev, assistantMsg]);
+            }
+            await refreshProjectsList();
+            return;
+          }
+
+          // ── ASK (CLARIFY WITH OPTIONS) ─────────────────────────────────
+          if (intentResult.intent === 'ask') {
+            if (intentResult.goal || (intentResult.awaiting && intentResult.awaiting.length > 0) || mergedRefIds.length > 0) {
+              const updatedProj = await updateProjectBrief(
+                targetProjectCaptured.id,
+                {
+                  goal:
+                    intentResult.goal ??
+                    targetProjectCaptured.brief?.goal ??
+                    content,
+                  awaiting:
+                    intentResult.awaiting ??
+                    targetProjectCaptured.brief?.awaiting ??
+                    [],
+                  referenceIds: mergedRefIds,
+                  ...(targetProjectCaptured.brief?.referenceStyle
+                    ? { referenceStyle: targetProjectCaptured.brief.referenceStyle }
+                    : {}),
+                  updatedAt: Date.now(),
+                }
+              );
+              syncProjectsState(updatedProj);
+            }
+
+            const doneRun = withRunFinalState(
+              withStepStatus(intakeRun, 'understand', 'done'),
+              { status: 'waiting_user' }
+            );
+            await persistRun(doneRun);
+            setRunsById((prev) => ({ ...prev, [doneRun.id]: doneRun }));
+
+            const assistantMsg = await addMessage({
+              projectId: targetProjectCaptured.id,
+              type: 'assistant_text',
+              content: intentResult.question ?? intentResult.reply,
+              ...(intentResult.options && intentResult.options.length > 0
+                ? { options: intentResult.options.slice(0, 4) }
+                : {}),
+              runId: doneRun.id,
+              createdAt: Math.max(Date.now(), userMsg.createdAt + 1),
+            });
+            if (activeProjectIdRef.current === targetProjectCaptured.id) {
+              setMessages((prev) => [...prev, assistantMsg]);
+            }
+            await refreshProjectsList();
+            return;
+          }
+
+          // ── @script MODE (TEXT + TIMING ONLY, ZERO RENDER) ─────────────
+          if (resolvedMode === 'script') {
+            updateIntakeRun((r) =>
+              withRunPhase(
+                withStepStatus(
+                  withStepStatus(r, 'understand', 'done'),
+                  'design',
+                  'running',
+                  undefined,
+                  'Writing script & checking timing'
+                ),
+                'gemini'
+              )
+            );
+            const scriptFromMedia = combinedProjectMedia
+              .filter((m) => m.kind === 'text' && m.textContent)
+              .map((m) => m.textContent?.trim() ?? '')
+              .join('\n\n');
+            const scriptRes = await callGeminiWithPolicy({
+              apiKey: effectiveApiKey,
+              modelName: effectiveModel,
+              backupModelName: effectiveBackupModel || undefined,
+              systemInstruction:
+                'You are a concise video scriptwriter and pacing coach. Write or polish the voiceover script in the user\'s language (English/Bengali/Banglish) and state estimated spoken duration (~2.4 words/sec Bengali, ~2.6 words/sec English, +0.5s per scene break). Keep it practical and ready to record. Do not output JSON.',
+              contents: [
+                {
+                  role: 'user',
+                  parts: [
+                    {
+                      text: [
+                        `Request: ${content || '(Estimate duration of attached script)'}`,
+                        scriptFromMedia ? `Attached script:\n${scriptFromMedia.slice(0, 3000)}` : '',
+                      ]
+                        .filter(Boolean)
+                        .join('\n\n'),
+                    },
+                  ],
+                },
+              ],
+              temperature: 0.4,
+              maxOutputTokens: 800,
+              thinkingConfig: buildThinkingConfig(effectiveModel),
+              signal: intakeController.signal,
+            });
+            if (intakeController.signal.aborted) return;
+
+            const pTok = scriptRes.usageMetadata?.promptTokenCount ?? 0;
+            const oTok = scriptRes.usageMetadata?.candidatesTokenCount ?? 0;
+            const tTok = scriptRes.usageMetadata?.thoughtsTokenCount ?? 0;
+            setSessionUsage((prev) => ({
+              requestsMade: prev.requestsMade + 1,
+              promptTokens: prev.promptTokens + pTok,
+              outputTokens: prev.outputTokens + oTok,
+              thoughtTokens: (prev.thoughtTokens ?? 0) + tTok,
+            }));
+
+            const doneRun = withRunFinalState(
+              withStepStatus(
+                {
+                  ...intakeRun,
+                  modelName: scriptRes.answeringModel,
+                  usedBackupModel: scriptRes.usedBackup,
+                  usage: {
+                    requests: intakeRun.usage.requests + 1,
+                    promptTokens: intakeRun.usage.promptTokens + pTok,
+                    outputTokens: intakeRun.usage.outputTokens + oTok,
+                    thoughtTokens: intakeRun.usage.thoughtTokens + tTok,
+                  },
+                },
+                'design',
+                'done'
+              ),
+              { status: 'done' }
+            );
+            await persistRun(doneRun);
+            setRunsById((prev) => ({ ...prev, [doneRun.id]: doneRun }));
+
+            const assistantMsg = await addMessage({
+              projectId: targetProjectCaptured.id,
+              type: 'assistant_text',
+              content: scriptRes.text.trim(),
+              runId: doneRun.id,
+              createdAt: Math.max(Date.now(), userMsg.createdAt + 1),
+            });
+            if (activeProjectIdRef.current === targetProjectCaptured.id) {
+              setMessages((prev) => [...prev, assistantMsg]);
+            }
+            await refreshProjectsList();
+            return;
+          }
+
+          // ── RESUME EXISTING PLAN / BRIEF ───────────────────────────────
+          if (intentResult.intent === 'resume') {
+            if (planIsFresherThanMedia && latestActivePlanMsg && startVideoBuildRef.current) {
+              setActiveRun(null);
+              setThinkingStartedAt(null);
+              abortControllerRef.current = null;
+              await startVideoBuildRef.current(
+                targetProjectCaptured,
+                latestActivePlanMsg,
+                updatedHistory
+              );
+              return;
+            }
+          }
+
+          // ── REPLY (GENERAL CHAT / QUESTION) ────────────────────────────
+          if (intentResult.intent === 'reply') {
+            const hasProjectContext =
+              existingMessages.some(
+                (m) =>
+                  m.type === 'plan' ||
+                  m.type === 'video' ||
+                  isMediaVideoMessage(m)
+              ) || fullMediaRecords.length > 0;
+
+            if (!hasProjectContext || isPureGreeting(content)) {
+              const doneRun = withRunFinalState(
+                withStepStatus(intakeRun, 'understand', 'done'),
+                { status: 'done' }
+              );
+              await persistRun(doneRun);
+              setRunsById((prev) => ({ ...prev, [doneRun.id]: doneRun }));
+
+              const assistantMsg = await addMessage({
+                projectId: targetProjectCaptured.id,
+                type: 'assistant_text',
+                content: intentResult.reply,
+                runId: doneRun.id,
+                createdAt: Math.max(Date.now(), userMsg.createdAt + 1),
+              });
+              if (activeProjectIdRef.current === targetProjectCaptured.id) {
+                setMessages((prev) => [...prev, assistantMsg]);
+              }
+              await refreshProjectsList();
+              return;
+            }
+          }
+
+          // Release intake run cleanly before handing off to executeMediaTurn / executeDirectorTurn
+          if (abortControllerRef.current === intakeController) {
+            abortControllerRef.current = null;
+            setActiveRun(null);
+            setThinkingStartedAt(null);
+          }
+
+          // Clear `awaiting` when transitioning into a build
+          if (targetProjectCaptured.brief?.awaiting.length) {
+            const clearedProj = await updateProjectBrief(
+              targetProjectCaptured.id,
+              {
+                ...targetProjectCaptured.brief,
+                awaiting: [],
+                referenceIds: mergedRefIds,
+                updatedAt: Date.now(),
+              }
+            );
+            syncProjectsState(clearedProj);
+          }
+
+          const hasUsableMedia = combinedProjectMedia.some(
+            (r) =>
+              !mergedRefIds.includes(r.id) &&
+              r.role !== 'reference' &&
+              (r.kind === 'video' || r.kind === 'image' || r.kind === 'audio')
+          );
+
+          const shouldUseMediaEngine =
+            useMedia &&
+            resolvedMode !== 'motion' &&
+            resolvedMode !== 'plan' &&
+            (intentResult.intent === 'build_media' ||
+              resolvedMode === 'editor' ||
+              resolvedMode === 'sound' ||
+              (intentResult.intent === 'edit_existing' &&
+                Boolean(latestMediaVideoMsg) &&
+                (!latestActivePlanMsg ||
+                  latestMediaVideoMsg!.createdAt >=
+                    latestActivePlanMsg.createdAt)) ||
+              (intentResult.intent === 'resume' && hasUsableMedia));
+
+          if (shouldUseMediaEngine && executeMediaTurnRef.current) {
+            const route = buildMediaRouteFromIntent({
+              intentResult,
+              allProjectMedia: combinedProjectMedia,
+              currentAttachments: fullMediaRecords,
+              messages: existingMessages,
+              projectBrief: targetProjectCaptured.brief,
+              userText: content,
+              agentMode: resolvedMode,
+            });
             await executeMediaTurnRef.current(
               targetProjectCaptured,
               updatedHistory,
-              content,
+              content || targetProjectCaptured.brief?.goal || 'Edit my media',
               fullMediaRecords,
               userMsg.id,
-              route
+              route,
+              { agentMode: resolvedMode }
+            );
+            return;
+          }
+
+          // Motion graphics / Director Q&A / @plan
+          if (executeDirectorTurnRef.current) {
+            const refStyleNote = formatReferenceStyleNote(
+              targetProjectCaptured.brief?.referenceStyle
+            );
+            const directorPrompt =
+              refStyleNote &&
+              (intentResult.intent === 'build_motion' ||
+                intentResult.intent === 'resume')
+                ? `${content || targetProjectCaptured.brief?.goal || 'Create motion graphics video'}\n\n[Apply studied reference style: ${refStyleNote}]`
+                : content || targetProjectCaptured.brief?.goal || '';
+            await executeDirectorTurnRef.current(
+              targetProjectCaptured,
+              existingMessages,
+              directorPrompt,
+              fullMediaRecords,
+              userMsg.id,
+              {
+                agentMode: resolvedMode,
+                planOnly: resolvedMode === 'plan',
+              }
             );
           }
-          return;
-        }
-
-        if (executeDirectorTurnRef.current) {
-          await executeDirectorTurnRef.current(
-            targetProjectCaptured,
-            existingMessages,
-            content,
-            fullMediaRecords,
-            userMsg.id
+        } catch (err: unknown) {
+          if (isAbortError(err) || intakeController.signal.aborted) {
+            return;
+          }
+          const msgText = err instanceof Error ? err.message : String(err);
+          const failedRun = withRunFinalState(
+            withStepStatus(intakeRun, 'understand', 'failed'),
+            {
+              status: 'failed',
+              error: {
+                summary: 'Could not process request.',
+                userAction: 'Please try again.',
+                details: msgText,
+                retryable: true,
+                retryPrompt: content,
+              },
+            }
           );
+          await persistRun(failedRun);
+          setRunsById((prev) => ({ ...prev, [failedRun.id]: failedRun }));
+          const errorMsg = await addMessage({
+            projectId: targetProjectCaptured.id,
+            type: 'error',
+            runId: failedRun.id,
+            summary: 'Could not process request.',
+            userAction: 'Please try again.',
+            details: msgText,
+            retryable: true,
+            retryPrompt: content,
+          });
+          if (activeProjectIdRef.current === targetProjectCaptured.id) {
+            setMessages((prev) => [...prev, errorMsg]);
+          }
+        } finally {
+          if (abortControllerRef.current === intakeController) {
+            abortControllerRef.current = null;
+            setActiveRun(null);
+            setThinkingStartedAt(null);
+          }
         }
       })();
 
@@ -1076,20 +1890,28 @@ function WorkspaceShell() {
       userPrompt: string,
       mediaRecords: MediaRecord[] = [],
       userMessageId: string = createDbId(),
-      options?: { autoBusyAttempt?: number }
+      options?: {
+        autoBusyAttempt?: number;
+        agentMode?: AgentModeId;
+        planOnly?: boolean;
+        targetSecondsOverride?: number;
+      }
     ) => {
       const controller = new AbortController();
       abortControllerRef.current = controller;
       setThinkingStartedAt(Date.now());
 
-      let currentRun = createAgentRun({
-        projectId: targetProject.id,
-        userMessageId,
-        userPrompt,
-        hasAttachments: mediaRecords.length > 0,
-        modelName: effectiveModel,
-        requestedModelName: effectiveModel,
-      });
+      let currentRun = withRunPhase(
+        createAgentRun({
+          projectId: targetProject.id,
+          userMessageId,
+          userPrompt,
+          hasAttachments: mediaRecords.length > 0,
+          modelName: effectiveModel,
+          requestedModelName: effectiveModel,
+        }),
+        'local'
+      );
       currentRun = withStepStatus(currentRun, 'understand', 'running');
 
       const updateLiveRun = (mutator: (prev: AgentRun) => AgentRun) => {
@@ -1193,27 +2015,36 @@ function WorkspaceShell() {
             if (controller.signal.aborted) return;
             if (phase === 'design') {
               updateLiveRun((r) =>
-                withStepStatus(
-                  r,
-                  'design',
-                  'running',
-                  undefined,
-                  'Designing the video'
+                withRunPhase(
+                  withStepStatus(
+                    r,
+                    'design',
+                    'running',
+                    undefined,
+                    'Designing the video'
+                  ),
+                  'gemini'
                 )
               );
             } else if (phase === 'check') {
               updateLiveRun((r) => {
                 const afterDesign = withStepStatus(r, 'design', 'done');
-                return withStepStatus(afterDesign, 'check', 'running');
+                return withRunPhase(
+                  withStepStatus(afterDesign, 'check', 'running'),
+                  'local'
+                );
               });
             } else if (phase === 'repair') {
               updateLiveRun((r) =>
-                withStepStatus(
-                  r,
-                  'check',
-                  'running',
-                  undefined,
-                  detail || 'Fixing issues'
+                withRunPhase(
+                  withStepStatus(
+                    r,
+                    'check',
+                    'running',
+                    undefined,
+                    detail || 'Fixing issues'
+                  ),
+                  'gemini'
                 )
               );
             }
@@ -1547,14 +2378,29 @@ function WorkspaceShell() {
               setMessages(messagesAfterPlan);
             }
 
-            if (autoBuild && startVideoBuildRef.current) {
+            const planTotalSec = getTotalDuration(result.output.plan.scenes);
+            const planDurationInfo = planDuration({
+              userText: userPrompt,
+              recentMessages: conversationMessages,
+              projectType: targetProject.type,
+            });
+            const shouldAutoBuild = autoBuild && !options?.planOnly;
+
+            if (shouldAutoBuild && startVideoBuildRef.current) {
               const startText = isBengaliText(userPrompt)
-                ? 'আপনার ভিডিও তৈরি করছি…'
-                : 'Building your video…';
+                ? `${formatClockDuration(planTotalSec)} দৈর্ঘ্যের ভিডিও তৈরি করছি (${planDurationInfo.basis})…`
+                : `Building a ${formatClockDuration(planTotalSec)} video (${planDurationInfo.basis})…`;
               const buildStartMsg = await addMessage({
                 projectId: targetProject.id,
                 type: 'assistant_text',
                 content: startText,
+                lengthAdjust: {
+                  targetSeconds: planTotalSec,
+                  basis: planDurationInfo.basis,
+                  isMedia: false,
+                  prompt: userPrompt,
+                  mode: options?.agentMode,
+                },
                 createdAt: Math.max(
                   Date.now(),
                   createdPlanMessage.createdAt + 1
@@ -1587,6 +2433,7 @@ function WorkspaceShell() {
               userPrompt,
               mediaRecords,
               userMessageId,
+              agentMode: options?.agentMode,
               nextAutoAttempt: currentAutoAttempt + 1,
               isBengali: isBengaliText(userPrompt),
             });
@@ -1700,7 +2547,8 @@ function WorkspaceShell() {
               window.setTimeout(() => {
                 void dispatchUserTurnImmediate(
                   nextQueued.text,
-                  nextQueued.attachments
+                  nextQueued.attachments,
+                  nextQueued.mode
                 );
               }, 0);
             }
@@ -1741,6 +2589,9 @@ function WorkspaceShell() {
       options?: {
         autoBusyAttempt?: number;
         existingIntroMsg?: AssistantTextMessage | null;
+        agentMode?: AgentModeId;
+        targetSecondsOverride?: number;
+        highQuality?: boolean;
       }
     ) => {
       const controller = new AbortController();
@@ -1894,11 +2745,20 @@ function WorkspaceShell() {
           backupModelName: effectiveBackupModel || undefined,
           route,
           existingMediaVideo,
+          referenceStyle: targetProject.brief?.referenceStyle,
+          targetSecondsOverride: options?.targetSecondsOverride,
+          highQuality: options?.highQuality,
           signal: controller.signal,
           onStep: (stepId: RunStepId, status, detail, label) => {
             updateLiveRun((r) =>
               withStepStatus(r, stepId, status, detail, label)
             );
+          },
+          onStepProgress: (stepId, progress) => {
+            updateLiveRun((r) => withStepProgress(r, stepId, progress));
+          },
+          onPhase: (phase) => {
+            updateLiveRun((r) => withRunPhase(r, phase));
           },
           onSubNote: (stepId, note) => {
             updateLiveRun((r) =>
@@ -2035,6 +2895,22 @@ function WorkspaceShell() {
 
         const updatedIntro: AssistantTextMessage = {
           ...introMsg,
+          content: buildMediaResultSummary({
+            durationSec: mediaResult.durationSec,
+            basis: mediaResult.durationBasis,
+            voiceSynced: mediaResult.voiceSynced,
+            voiceCutsCount: mediaResult.voiceCutsCount,
+            qualityProfile: mediaResult.qualityProfile,
+            isBn: useBengali,
+          }),
+          lengthAdjust: {
+            targetSeconds: mediaResult.durationSec,
+            basis: mediaResult.durationBasis,
+            isMedia: true,
+            prompt: userPrompt,
+            referenceMediaIds: route.referenceMediaIds,
+            mode: options?.agentMode,
+          },
           runId: finalizedRun.id,
           debugInfo: agentDebugInfo,
         };
@@ -2054,6 +2930,11 @@ function WorkspaceShell() {
           routerReason: route.reason,
           runId: finalizedRun.id,
           parentVideoId: existingMediaVideo?.id,
+          mode: options?.agentMode,
+          durationBasis: mediaResult.durationBasis,
+          voiceSynced: mediaResult.voiceSynced,
+          voiceCutsCount: mediaResult.voiceCutsCount,
+          qualityProfile: mediaResult.qualityProfile,
           debugInfo: agentDebugInfo,
           createdAt: Math.max(Date.now(), introMsg.createdAt + 1),
         });
@@ -2086,6 +2967,7 @@ function WorkspaceShell() {
             userPrompt,
             mediaRecords: newMediaRecords,
             userMessageId,
+            agentMode: options?.agentMode,
             route,
             existingIntroMsg: introMsg,
             nextAutoAttempt: currentAutoAttempt + 1,
@@ -2208,7 +3090,8 @@ function WorkspaceShell() {
               window.setTimeout(() => {
                 void dispatchUserTurnImmediate(
                   nextQueued.text,
-                  nextQueued.attachments
+                  nextQueued.attachments,
+                  nextQueued.mode
                 );
               }, 0);
             }
@@ -2239,7 +3122,8 @@ function WorkspaceShell() {
 
   const handleSendMessage = async (
     content: string,
-    attachments: Array<Omit<MediaRecord, 'projectId'>>
+    attachments: Array<Omit<MediaRecord, 'projectId'>>,
+    mode?: AgentModeId
   ): Promise<boolean> => {
     if (!effectiveApiKey) {
       return false;
@@ -2255,6 +3139,7 @@ function WorkspaceShell() {
       const queuedItem: QueuedMessageDraft = {
         id: createDbId(),
         text: content,
+        ...(mode ? { mode } : {}),
         attachments,
         createdAt: Date.now(),
         status: 'queued',
@@ -2264,7 +3149,134 @@ function WorkspaceShell() {
     }
 
     clearBusyRetryState();
-    return dispatchUserTurnImmediate(content, attachments);
+    return dispatchUserTurnImmediate(content, attachments, mode);
+  };
+
+  const handleSelectAssistantOption = async (
+    messageId: string,
+    option: string
+  ) => {
+    const updated = await markAssistantOptionAnswered(messageId, option);
+    if (updated && activeProjectIdRef.current === updated.projectId) {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === updated.id ? updated : m))
+      );
+    }
+    await handleSendMessage(option, []);
+  };
+
+  const handleAdjustLength = async (
+    message: AssistantTextMessage,
+    direction: 'shorter' | 'longer'
+  ) => {
+    if (
+      !activeProject ||
+      !message.lengthAdjust ||
+      thinkingStartedAt !== null ||
+      buildingVideoMessageId !== null
+    ) {
+      return;
+    }
+    const { lengthAdjust } = message;
+    const markedMsg: AssistantTextMessage = {
+      ...message,
+      lengthAdjust: {
+        ...lengthAdjust,
+        adjustedApplied: true,
+      },
+    };
+    await updateMessage(markedMsg);
+    if (activeProjectIdRef.current === activeProject.id) {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === markedMsg.id ? markedMsg : m))
+      );
+    }
+
+    const nextTarget = adjustDurationTarget(lengthAdjust.targetSeconds, direction);
+    const label = formatClockDuration(nextTarget);
+    const adjustPrompt = `Make the video ${direction} (target ${label}): ${lengthAdjust.prompt}`;
+
+    if (lengthAdjust.isMedia) {
+      const route: RouteTurnResult = {
+        route: 'media',
+        reason: `Adjusting edit length to ${label} (${direction}).`,
+        useFootage: true,
+        referenceOnly: (lengthAdjust.referenceMediaIds?.length ?? 0) > 0,
+        editExisting: true,
+        referenceMediaIds: lengthAdjust.referenceMediaIds ?? [],
+        usedAiClassifier: false,
+      };
+      await executeMediaTurn(
+        activeProject,
+        messages,
+        adjustPrompt,
+        [],
+        createDbId(),
+        route,
+        {
+          agentMode: lengthAdjust.mode,
+          targetSecondsOverride: nextTarget,
+        }
+      );
+      return;
+    }
+
+    await executeDirectorTurn(
+      activeProject,
+      messages,
+      adjustPrompt,
+      [],
+      createDbId(),
+      {
+        agentMode: lengthAdjust.mode,
+        targetSecondsOverride: nextTarget,
+      }
+    );
+  };
+
+  const handleHighQualityRender = async (targetVideoMsg: MediaVideoMessage) => {
+    if (
+      !activeProject ||
+      thinkingStartedAt !== null ||
+      buildingVideoMessageId !== null
+    ) {
+      return;
+    }
+    const allMedia = filterOutRenderedArtifacts(
+      await listProjectMedia(activeProject.id),
+      messages
+    );
+    const refIds = Array.from(
+      new Set([
+        ...(activeProject.brief?.referenceIds ?? []),
+        ...allMedia.filter((r) => r.role === 'reference').map((r) => r.id),
+      ])
+    );
+    const route: RouteTurnResult = {
+      route: targetVideoMsg.editSpec.tracks.some((t) => t.kind === 'mg')
+        ? 'hybrid'
+        : 'media',
+      reason: 'Re-rendering video in high quality.',
+      useFootage: true,
+      referenceOnly: refIds.length > 0,
+      editExisting: true,
+      targetMediaVideoId: targetVideoMsg.id,
+      referenceMediaIds: refIds,
+      usedAiClassifier: false,
+    };
+    await executeMediaTurn(
+      activeProject,
+      messages,
+      targetVideoMsg.brief || 'Render high quality version',
+      [],
+      createDbId(),
+      route,
+      {
+        agentMode: targetVideoMsg.mode,
+        targetSecondsOverride: targetVideoMsg.durationSec,
+        highQuality: true,
+      }
+    );
   };
 
   const handleCancelQueued = (draftId: string) => {
@@ -2278,7 +3290,7 @@ function WorkspaceShell() {
     const target = queuedDrafts.find((d) => d.id === draftId);
     if (!target) return;
     setQueuedDrafts((prev) => prev.filter((d) => d.id !== draftId));
-    void dispatchUserTurnImmediate(target.text, target.attachments);
+    void dispatchUserTurnImmediate(target.text, target.attachments, target.mode);
   };
 
   const handleRetryAssistantTurn = (assistantMessageId: string) => {
@@ -3586,7 +4598,12 @@ function WorkspaceShell() {
               onRetryAssistantTurn={handleRetryAssistantTurn}
               onRetryError={handleRetryError}
               onUndoEdit={(id) => void handleUndoEdit(id)}
+              onSelectAssistantOption={(msgId, opt) =>
+                void handleSelectAssistantOption(msgId, opt)
+              }
+              onAdjustLength={(msg, dir) => void handleAdjustLength(msg, dir)}
               onRequestMediaEdit={() => setFocusComposerSignal((n) => n + 1)}
+              onHighQualityRender={(msg) => void handleHighQualityRender(msg)}
               hasBackupModel={Boolean(effectiveBackupModel)}
               onOpenSettings={() => setSettingsOpen(true)}
               formatPreference={composerFormat}

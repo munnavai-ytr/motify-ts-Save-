@@ -1,4 +1,5 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
+import type { AgentModeId } from './agent/modes';
 import type { VideoSpec } from './kit/spec';
 import type { MediaAnalysis } from './media/analyzer';
 import type { EditSpec } from './media/edit-types';
@@ -11,11 +12,13 @@ import type {
   KitVideoMessage,
   LegacyVideoMessage,
   MediaRecord,
+  MediaRole,
   MediaVideoMessage,
   NewChatMessage,
   Plan,
   PlanMessage,
   Project,
+  ProjectBrief,
   VideoFormat,
   VideoSceneRecord,
   VideoType,
@@ -86,7 +89,7 @@ interface MotionAIDB extends DBSchema {
 }
 
 const DB_NAME = 'motionai_db';
-const DB_VERSION = 8;
+const DB_VERSION = 9;
 const MEDIA_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
 let dbPromise: Promise<IDBPDatabase<MotionAIDB>> | null = null;
@@ -188,6 +191,10 @@ export function getDb(): Promise<IDBPDatabase<MotionAIDB>> {
             cacheStore.createIndex('by-expiresAt', 'expiresAt');
           }
         }
+        if (oldVersion < 9) {
+          // Version 9 adds optional fields `Project.brief`, `MediaRecord.role`,
+          // `UserTextMessage.mode`, and `MediaVideoMessage` quality/voice metadata.
+        }
       },
     });
   }
@@ -284,7 +291,7 @@ export async function createProject(
 
 export async function updateProject(
   id: string,
-  patch: Partial<Pick<Project, 'title' | 'format' | 'type' | 'updatedAt'>>
+  patch: Partial<Pick<Project, 'title' | 'format' | 'type' | 'brief' | 'updatedAt'>>
 ): Promise<Project> {
   const db = await getDb();
   const existing = await db.get('projects', id);
@@ -297,6 +304,28 @@ export async function updateProject(
     title: patch.title !== undefined ? patch.title.trim() || 'Untitled chat' : existing.title,
     updatedAt: patch.updatedAt ?? Date.now(),
   };
+  await db.put('projects', updated);
+  return updated;
+}
+
+export async function updateProjectBrief(
+  projectId: string,
+  brief: ProjectBrief | undefined
+): Promise<Project> {
+  const db = await getDb();
+  const existing = await db.get('projects', projectId);
+  if (!existing) {
+    throw new Error('Project not found.');
+  }
+  const updated: Project = {
+    ...existing,
+    updatedAt: Date.now(),
+  };
+  if (brief) {
+    updated.brief = brief;
+  } else {
+    delete updated.brief;
+  }
   await db.put('projects', updated);
   return updated;
 }
@@ -335,6 +364,22 @@ export async function putMediaRecords(records: MediaRecord[]): Promise<void> {
   const tx = db.transaction('media', 'readwrite');
   for (const record of records) {
     await tx.store.put(record);
+  }
+  await tx.done;
+}
+
+export async function updateMediaRoles(
+  roles: Record<string, MediaRole>
+): Promise<void> {
+  const entries = Object.entries(roles);
+  if (entries.length === 0) return;
+  const db = await getDb();
+  const tx = db.transaction('media', 'readwrite');
+  for (const [id, role] of entries) {
+    const existing = await tx.store.get(id);
+    if (existing && existing.role !== role) {
+      await tx.store.put({ ...existing, role });
+    }
   }
   await tx.done;
 }
@@ -549,6 +594,11 @@ export async function saveMediaVideoVersion(input: {
   routerReason?: string;
   runId?: string;
   parentVideoId?: string;
+  mode?: AgentModeId;
+  durationBasis?: string;
+  voiceSynced?: boolean;
+  voiceCutsCount?: number;
+  qualityProfile?: 'draft' | 'high';
   debugInfo?: AgentDebugInfo;
   createdAt?: number;
   titleHint?: string;
@@ -595,6 +645,11 @@ export async function saveMediaVideoVersion(input: {
     ...(input.routerReason ? { routerReason: input.routerReason } : {}),
     ...(input.runId ? { runId: input.runId } : {}),
     ...(input.parentVideoId ? { parentVideoId: input.parentVideoId } : {}),
+    ...(input.mode ? { mode: input.mode } : {}),
+    ...(input.durationBasis ? { durationBasis: input.durationBasis } : {}),
+    ...(input.voiceSynced !== undefined ? { voiceSynced: input.voiceSynced } : {}),
+    ...(input.voiceCutsCount !== undefined ? { voiceCutsCount: input.voiceCutsCount } : {}),
+    ...(input.qualityProfile ? { qualityProfile: input.qualityProfile } : {}),
     ...(input.debugInfo ? { debugInfo: input.debugInfo } : {}),
   };
 

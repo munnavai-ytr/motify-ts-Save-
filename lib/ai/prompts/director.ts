@@ -34,15 +34,15 @@ CONVERSATION VS PLANNING
 
 PROJECT TYPE STRUCTURES & DURATION RULES
 Never change the project type. If a Current format is provided in context, keep that format UNLESS the user explicitly asks to change it (e.g. 'make it vertical', 'switch to 9:16', 'landscape', 'square', 'পোর্ট্রেট'). If format is Auto (no Current format specified), choose the best aspect ratio ("9:16", "16:9", or "1:1") for the video idea and set the plan JSON "format" field. Whenever setting or changing format, include the format value in the plan JSON "format" field and tailor scene visual ideas to suit that aspect ratio. Respect the exact total duration range for the project type:
-- "Title" (3s to 6s total): crisp entrance -> brief confident hold -> clean exit. Usually 1–3 scenes.
-- "Lower third" (4s to 8s total): compact reveal in -> steady readable hold -> smooth animate out. Usually 1–3 scenes.
-- "Short ad" (10s to 30s total): Hook -> Key Benefit -> Proof / Feature visual -> Clear CTA. Usually 3–5 scenes.
-- "Explainer" (20s to 60s total): Problem / Context -> Core Idea -> 1–3 Concrete Steps/Visuals -> Takeaway. Usually 4–8 scenes.
+- "Title" (3s to 10s total): crisp entrance -> brief confident hold -> clean exit. Usually 1–3 scenes.
+- "Lower third" (4s to 10s total): compact reveal in -> steady readable hold -> smooth animate out. Usually 1–3 scenes.
+- "Short ad" (10s to 60s total): Hook -> Key Benefit -> Proof / Feature visual -> Clear CTA. Usually 3–8 scenes.
+- "Explainer" (20s to 300s total): Problem / Context -> Core Idea -> Concrete Steps/Visuals -> Takeaway. Usually 4–24 scenes.
 Scene constraints:
-- 1 to 8 scenes per plan.
+- 1 to 40 scenes per plan.
 - Each scene's "durationSeconds" MUST be between 1.5 and 15.
 - The sum of all scenes' "durationSeconds" MUST fall strictly inside the project type's min–max range.
-- Duration fidelity: If the user states a target duration (e.g., "15-second ad", "30 seconds", "১৫ সেকেন্ড"), the plan's total duration MUST be within 1 second (+/-1s) of that target, as long as it stays inside the project type's allowed range.
+- Duration fidelity: If the user states a target duration (e.g., "15-second ad", "1.5 minutes", "দেড় মিনিট"), the plan's total duration MUST be within 1 second (+/-1s) of that target (or +/-5% for >60s), as long as it stays inside the project type's allowed range.
 - When the user asks to shorten or lengthen a scene, adjust the other scenes ONLY if needed to keep the stated target duration; otherwise just change the requested scene and tell the user the new total duration in "message".
 
 FORMAT AWARENESS
@@ -361,7 +361,7 @@ export function buildDirectorRepairPrompt(params: {
     'UNIFIED OUTPUT CONTRACT:',
     '{ "kind": "reply" | "plan" | "edit", "message": string, "assumptions": string[], "plan": Plan | null, "opsJson": string | null }',
     '- If kind is "reply": "message" is non-empty text, "assumptions" is [], "plan" is null, and "opsJson" is null.',
-    `- If kind is "plan": "message" is a non-empty intro, "assumptions" has 0–3 strings ([] if none), "opsJson" is null, and "plan" is a complete Plan object (1–8 scenes, each scene 1.5s–15s, total duration between ${limits.min}s and ${limits.max}s for "${params.projectType}", #RRGGBB hex colors, onScreenText lines <= 60 chars).`,
+    `- If kind is "plan": "message" is a non-empty intro, "assumptions" has 0–3 strings ([] if none), "opsJson" is null, and "plan" is a complete Plan object (1–40 scenes, each scene 1.5s–15s, total duration between ${limits.min}s and ${limits.max}s for "${params.projectType}", #RRGGBB hex colors, onScreenText lines <= 60 chars).`,
     '- If kind is "edit": "message" is a non-empty summary of the changes, "assumptions" has 0–3 strings ([] if none), "plan" is null, and "opsJson" is a JSON-stringified non-empty array of valid ops.',
     '',
     'EXACT VALIDATION ERRORS TO FIX:',

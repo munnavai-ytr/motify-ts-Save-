@@ -24,6 +24,9 @@ import {
   type DirectorOutput,
   type RawPlanAudio,
 } from '@/lib/ai/plan-schema';
+import {
+  extractExplicitDurationSeconds,
+} from '@/lib/agent/duration';
 import { isBengaliText } from '@/lib/agent/intent';
 import {
   buildDirectorContextMessage,
@@ -132,43 +135,11 @@ function reconcileSceneIds(
   });
 }
 
-const BENGALI_DIGITS = '০১২৩৪৫৬৭৮৯';
-
-function normalizeDigits(text: string): string {
-  return text.replace(/[০-৯]/g, (d) => String(BENGALI_DIGITS.indexOf(d)));
-}
-
-function extractTargetDurationFromText(text: string): number | null {
-  const normalized = normalizeDigits(text)
-    // Ignore relative delta phrases like "by 2 seconds"
-    .replace(
-      /\b(?:by|plus|minus)\s+\d+(?:\.\d+)?\s*(?:seconds?|secs?|s(?![a-zA-Z]))/gi,
-      ' '
-    )
-    // Ignore single-scene duration edits like "scene 2 to 3s"
-    .replace(
-      /(?:scene|সিন)\s*\d+\s*(?:to|at|for|=|:)?\s*\d+(?:\.\d+)?\s*(?:seconds?|secs?|s(?![a-zA-Z])|সেকেন্ড(?:ের)?)/gi,
-      ' '
-    );
-
-  const regex =
-    /(\d+(?:\.\d+)?)\s*(?:-|\s)*(?:seconds?|secs?|s(?![a-zA-Z])|সেকেন্ড(?:ের)?)/gi;
-
-  let lastMatch: number | null = null;
-  for (const match of normalized.matchAll(regex)) {
-    const num = Number(match[1]);
-    if (Number.isFinite(num) && num > 0) {
-      lastMatch = roundDuration(num);
-    }
-  }
-  return lastMatch;
-}
-
 function detectTargetDurationSeconds(
   userPrompt: string,
   recentMessages: ChatMessage[]
 ): number | null {
-  const fromCurrent = extractTargetDurationFromText(userPrompt);
+  const fromCurrent = extractExplicitDurationSeconds(userPrompt);
   if (fromCurrent !== null) {
     return fromCurrent;
   }
@@ -176,7 +147,7 @@ function detectTargetDurationSeconds(
   for (let i = recentMessages.length - 1; i >= 0; i--) {
     const msg = recentMessages[i];
     if (msg.type === 'user_text') {
-      const fromHistory = extractTargetDurationFromText(msg.content);
+      const fromHistory = extractExplicitDurationSeconds(msg.content);
       if (fromHistory !== null) {
         return fromHistory;
       }
@@ -397,11 +368,12 @@ function validateDirectorOutput(
         targetDurationSeconds <= limits.max
       ) {
         const total = getTotalDuration(parsedOutput.plan.scenes);
-        if (Math.abs(total - targetDurationSeconds) > 1) {
+        const tolerance = Math.max(1.5, Math.round(targetDurationSeconds * 0.05 * 10) / 10);
+        if (Math.abs(total - targetDurationSeconds) > tolerance) {
           return {
             valid: false,
             errors: [
-              `Total is ${formatSeconds(total)} but the user asked for ${formatSeconds(targetDurationSeconds)} (+/-1s)`,
+              `Total is ${formatSeconds(total)} but the user asked for ${formatSeconds(targetDurationSeconds)} (+/-${formatSeconds(tolerance)})`,
             ],
           };
         }
